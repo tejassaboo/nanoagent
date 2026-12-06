@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+import math
 import time
 from typing import Any
 
@@ -93,7 +94,23 @@ def normalize_usage(raw: Any) -> dict[str, int]:
         reasoning = _first_number(raw, "reasoning_tokens", "reasoning")
     if reasoning is not None:
         usage["reasoning_tokens"] = reasoning
+
+    # OpenRouter reports what each request was billed, in USD, beside its tokens: `cost` is what the
+    # key is charged and `cost_details.upstream_inference_cost` what the provider charged. Kept as
+    # whole nano-dollars, so they add up across calls, steps and the run as the token counts do.
+    billed = _nano_dollars(_field(raw, "cost"))
+    if billed is not None:
+        usage["billed_cost_nanousd"] = billed
+    upstream = _nano_dollars(_field(_field(raw, "cost_details"), "upstream_inference_cost"))
+    if upstream is not None:
+        usage["upstream_cost_nanousd"] = upstream
     return usage
+
+
+def _nano_dollars(dollars: Any) -> int | None:
+    if isinstance(dollars, bool) or not isinstance(dollars, (int, float)) or not math.isfinite(dollars):
+        return None
+    return round(dollars * 1e9)
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +127,8 @@ class ModelCallProfile:
     cost: float
     error: str | None = None
     started: float | None = None
+    # Who served the call, when the gateway names it (OpenRouter's `provider`); else None.
+    provider: str | None = None
 
     @property
     def output_tokens_per_second(self) -> float | None:
@@ -128,6 +147,8 @@ class ModelCallProfile:
             "usage": dict(self.usage),
             "cost": self.cost,
             "error": self.error,
+            # Only when known, so a call no provider is named for is recorded as it always was.
+            **({"provider": self.provider} if self.provider is not None else {}),
         }
 
 
@@ -250,6 +271,7 @@ class _ModelCallTimer:
         usage: Mapping[str, int] | None = None,
         cost: float = 0.0,
         error: str | None = None,
+        provider: str | None = None,
     ) -> ModelCallProfile:
         ended = self.clock()
         ttft = None if self.first_delta is None else max(0.0, self.first_delta - self.started)
@@ -263,6 +285,7 @@ class _ModelCallTimer:
             cost=cost,
             error=error,
             started=self.started,
+            provider=provider,
         )
 
 
@@ -306,8 +329,9 @@ class StepProfiler:
         usage: Mapping[str, int] | None = None,
         cost: float = 0.0,
         error: str | None = None,
+        provider: str | None = None,
     ) -> ModelCallProfile:
-        record = timer.finish(usage=usage, cost=cost, error=error)
+        record = timer.finish(usage=usage, cost=cost, error=error, provider=provider)
         # A failed attempt is not a completed turn, but the time it took was spent on the model.
         (self._model_calls if error is None else self._failed_model_calls).append(record)
         return record
