@@ -12,14 +12,28 @@ one section, ``## Company travel policy``, after the task's system prompt:
 **Citations.** With ``hot_labels: cited`` (the default) every handbook line is shown with its line number,
 and the section asks the agent to write, in the message that calls ``submit``, one line such as
 ``CITED: 120-135, 410-412`` naming the lines its decision rests on. The task, its tools and the submit
-schema are unchanged; the line is read from the agent's messages (:func:`cited_ranges`). After a ``hot``
+schema are unchanged; the line is read from the agent's messages, or from the reasoning a reasoning model
+returns beside its submit call (:func:`cited_ranges`). After a ``hot``
 run whose verdict is valid, those ranges are taught to the hot set (:meth:`Policy.learn`); an invalid
 verdict, a missing line or one with no usable range teaches nothing. With ``hot_labels: external`` the
 handbook is shown as written, nothing is asked of the agent and the run teaches nothing: whoever holds
-the labels calls :func:`nanoagent.plugin.hotset.learn` with the same directory and parameters. Once the
-hot block replaces the handbook, only the chunks a run was sent can be taught by its citation (a range
-that spans a gap between two of them does not reach the chunks in the gap), so cited labels raise counts
-but admit no chunk the agent has not seen; external labels are not limited that way.
+the labels calls :func:`nanoagent.plugin.hotset.learn` with the same directory and parameters.
+
+**Exploring.** A run's citation teaches only the chunks the run was sent (a range that spans a gap between
+two of them does not reach the chunks in the gap), so a hot block alone could never grow. With probability
+``hot_explore`` a request past warm-up is therefore sent the whole handbook (mode ``explore``), and its
+citation may admit any passage. The coin is a seeded hash of the task input
+(:func:`nanoagent.plugin.hotset.explores`): the same request explores in every process, under ``hot`` and
+``hot_random`` alike.
+
+**Defaults by label source.** ``hot_min_count`` and ``hot_explore`` default by ``hot_labels``
+(:data:`LABEL_DEFAULTS`). Cited labels are noisy and limited to what was shown: a chunk is admitted at its
+second citation, and one request in ten explores. External labels are authored and reach any chunk: the
+first citation admits, and nothing explores. Offline, on ten handbooks' authored labels streamed once in
+random order, a threshold of 1 sent every needed passage to 73% of the requests past warm-up in 14% of the
+handbook's words, against 55% in 8% for a threshold of 2; exploring bought those labels nothing but words.
+With labels limited to what was sent (a perfect citer), exploring one request in ten raised the share
+from 42% to 52% over three passes (threshold 2), at 15% of the words instead of 5%.
 
 Each run records what it sent (:meth:`Policy.record`): the mode, the chunks and handbook words sent, the
 hot set's parameters and the decisions it had learned from.
@@ -41,15 +55,27 @@ if TYPE_CHECKING:
 TITLE = "Company travel policy"
 POLICIES = ("off", "full", "hot", "hot_random")
 LABELS = ("cited", "external")
+# hot_labels -> the (hot_min_count, hot_explore) used when the config leaves them null.
+LABEL_DEFAULTS = {"cited": (2, 0.1), "external": (1, 0.0)}
 CITE_INSTRUCTION = (
     "Every handbook line below starts with its line number and a bar. In the same message as your "
     f"{SUBMIT} call, before the call, write one line naming the handbook lines your decision rests on, in this form:\n"
-    "CITED: 120-135, 410-412"
+    "CITED: 120-135, 410-412\n"
+    "Write the line out in full, with your own line numbers; deciding to write it is not enough."
 )
-_DECORATION = " \t*_`>#[]()."  # markdown and brackets a model may put around the label or an item
-_CITED = re.compile(r"[\s*_`>#-]*CITED[\s*_`]*:(.*)", re.IGNORECASE)  # matched at the start of a line
+EXAMPLE = [(120, 135), (410, 412)]  # the instruction's own example: a model that echoes it has cited nothing
+_DECORATION = " \t*_`>#[]().\"'"  # markdown, brackets and quotes a model may put around the label or an item
 _SEPARATOR = re.compile(r"[,;]|\band\b", re.IGNORECASE)
 _RANGE = re.compile(r"(?:lines?\s*)?(\d{1,7})(?:\s*(?:-|–|to)\s*(\d{1,7}))?", re.IGNORECASE)
+_SENTENCE_END = re.compile(r"[.!?][\"')\]]*(?:\s|$)")
+# Where a citation may stand, most trusted first: the label starting a line (any case, decorated or not), the
+# upper-case label inside a sentence, and the verb "cite" right before "lines" or a range of two numbers (so
+# "cite 3 reasons" is no citation). Each pattern ends where the list of lines begins.
+_FORMS = (
+    re.compile(r"^[ \t*_`>#-]*CITED(?:[ \t]+lines?)?[ \t*_`]*:", re.IGNORECASE | re.MULTILINE),
+    re.compile(r"(?<![A-Za-z])CITED(?: lines?)?:"),
+    re.compile(r"\bcite\s+(?=lines?\s*\d|\d+\s*(?:-|–|to)\s*\d)", re.IGNORECASE),
+)
 
 
 def policy_name(value: Any) -> str:
@@ -57,20 +83,15 @@ def policy_name(value: Any) -> str:
     return "off" if value is None or value is False or str(value).lower() in ("off", "false", "none", "") else str(value)
 
 
-def parse_citation(text: str) -> list[tuple[int, int]]:
-    """The line ranges on the last line of ``text`` that starts with ``CITED:``, as (first, last) with
-    first <= last.
+def _ranges(items: str) -> list[tuple[int, int]]:
+    """The line ranges listed in ``items``, as (first, last) with first <= last.
 
-    The label may be decorated (``**CITED:**``) but must start its line, so "not cited: 3" in a sentence is
-    not a citation. The line's items are separated by commas, semicolons or "and". An item starts with one
-    line number or two joined by a dash or "to", optionally after "line" or "lines", and may go on with a
-    remark after a space or in brackets (``12-14 (lodging caps)``). Any other item is dropped, so a section
-    number such as 3.1.2 is not read as lines. No such line gives []."""
-    found = [match[1] for line in text.splitlines() if (match := _CITED.match(line))]
-    if not found:
-        return []
+    Items are separated by commas, semicolons or "and". An item starts with one line number or two joined
+    by a dash or "to", optionally after "line" or "lines", and may go on with a remark after a space or in
+    brackets (``12-14 (lodging caps)``). Any other item is dropped, so a section number such as 3.1.2, a
+    date or a time is not read as lines."""
     ranges = []
-    for item in _SEPARATOR.split(found[-1]):
+    for item in _SEPARATOR.split(items):
         item = item.strip(_DECORATION)
         match = _RANGE.match(item)
         if match and item[match.end() : match.end() + 1] in ("", " ", "\t", "("):
@@ -79,12 +100,40 @@ def parse_citation(text: str) -> list[tuple[int, int]]:
     return ranges
 
 
+def parse_citation(text: str) -> list[tuple[int, int]]:
+    """The line ranges ``text`` cites (see :func:`_ranges`), or [] when it cites none.
+
+    Three forms are read, and the first that yields a range wins; within a form, the last occurrence does.
+      1. A line that starts with the label: ``CITED: 120-135``, ``**Cited lines:** 7``.
+      2. The upper-case label inside a sentence: ``Let me write CITED: 589-604.`` (so "not cited: 3" is no
+         citation); the list ends with the sentence.
+      3. The verb before a number: ``I'll cite 687-718 and 212-216.``; the list ends with the sentence.
+    A line in form 1 is what was asked for, so it outranks a later sentence in form 2 or 3.
+    Forms 2 and 3 are what a reasoning model leaves in its reasoning when it calls ``submit`` without
+    writing the line out. A citation equal to the instruction's own example (:data:`EXAMPLE`) is an echo of
+    the instruction and is skipped."""
+    for form, pattern in enumerate(_FORMS):
+        for match in reversed(list(pattern.finditer(text))):
+            items = text[match.end() :].split("\n", 1)[0]
+            if form:
+                items = _SENTENCE_END.split(items, maxsplit=1)[0]
+            ranges = _ranges(items)
+            if ranges and ranges != EXAMPLE:
+                return ranges
+    return []
+
+
 def cited_ranges(messages: list[dict[str, Any]]) -> list[tuple[int, int]]:
-    """The line ranges of the last assistant message of ``messages`` that cites any (:func:`parse_citation`)."""
+    """The line ranges of the last assistant message of ``messages`` that cites any (:func:`parse_citation`).
+
+    A message's text is read first, then its separated reasoning (``reasoning_content``): a reasoning model
+    that calls ``submit`` often writes no text beside the call and leaves the ``CITED:`` line in its reasoning."""
     for message in reversed(messages):
-        content = message.get("content")
-        if message.get("role") == "assistant" and isinstance(content, str) and (ranges := parse_citation(content)):
-            return ranges
+        if message.get("role") != "assistant":
+            continue
+        for part in (message.get("content"), message.get("reasoning_content")):
+            if isinstance(part, str) and (ranges := parse_citation(part)):
+                return ranges
     return []
 
 
@@ -95,8 +144,9 @@ class Policy:
     anything and the prompt, the record and the learning step all see one selection.
     """
 
-    def __init__(self, harness: NanoAgentConfig, root: Path, runner: str) -> None:
-        """The policy ``harness`` configures for the plugin in ``root``, for a task run by ``runner``."""
+    def __init__(self, harness: NanoAgentConfig, root: Path, runner: str, request: str) -> None:
+        """The policy ``harness`` configures for the plugin in ``root``, for a task run by ``runner`` on the
+        task input ``request`` (any text that identifies the request; it decides the exploration coin)."""
         self.name = policy_name(harness.policy)
         if self.name not in POLICIES:
             raise ValueError(f"unknown harness.policy {harness.policy!r}: use one of {list(POLICIES)}")
@@ -113,8 +163,12 @@ class Policy:
         if not harness.hot_state:
             raise ValueError(f"harness.policy {self.name} needs harness.hot_state, the directory that keeps what it learns")
         self.labels = harness.hot_labels
+        min_count, explore = LABEL_DEFAULTS[self.labels]
+        self.explore = explore if harness.hot_explore is None else harness.hot_explore
+        if not 0 <= self.explore <= 1:
+            raise ValueError(f"harness.hot_explore must be between 0 and 1, not {self.explore}")
         self.params = hotset.HotParams(
-            min_count=harness.hot_min_count,
+            min_count=min_count if harness.hot_min_count is None else harness.hot_min_count,
             bloom_p=harness.hot_bloom_p,
             min_decisions=harness.hot_min_decisions,
             twin=harness.hot_twin,
@@ -122,7 +176,8 @@ class Policy:
         )
         self.directory = Path(harness.hot_state)
         self._state = hotset.load(self.directory, self.handbook, self.params)
-        self.selection = hotset.select(self._state, self.handbook, random=self.name == "hot_random")
+        coin = hotset.explores(self.params.seed, request, self.explore)
+        self.selection = hotset.select(self._state, self.handbook, random=self.name == "hot_random", explore=coin)
 
     @property
     def numbered(self) -> bool:
@@ -158,11 +213,12 @@ class Policy:
             record["chunks_sent"] = list(self.selection.chunk_ids)
             record["words_sent"] = sum(book.chunks[i].words for i in self.selection.chunk_ids)
         return record | {
+            "explored": self.selection.mode == "explore",
             "hot_chunks": list(self.selection.hot_ids),
             "decisions": self.selection.decisions,
             "labels": self.labels,
             "state": str(hotset.state_path(self.directory, book)),
-            "params": {"hot_" + key: value for key, value in vars(self.params).items()},
+            "params": {"hot_" + key: value for key, value in vars(self.params).items()} | {"hot_explore": self.explore},
             "structures": self._state.structures(),
         }
 

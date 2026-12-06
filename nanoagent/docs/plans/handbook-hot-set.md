@@ -33,6 +33,11 @@ handbook needs nothing tuned.
    admitted), the agent gets the whole handbook. Every line starts with its line number, and the
    section asks for one line in the message that calls `submit`, such as `CITED: 120-135, 410-412`,
    naming the lines the decision rests on. The task, its tools and the submit schema are unchanged.
+   The line is read from the agent's messages, or from the reasoning a reasoning model returns
+   beside its submit call. DeepSeek V4 Flash leaves the message empty and often only states the
+   citation inside a sentence of its reasoning ("Let me write CITED: 589-604.", "I'll cite 687-718."),
+   so those two forms are read as well when no line starts with the label. An echo of the
+   instruction's own example is not a citation.
 2. **Learning.** After a run whose verdict is valid, the cited line ranges are mapped to chunks. Each
    chunk's fingerprint is added to a count-min sketch of citation counts, and a chunk whose estimate
    reaches `hot_min_count` is added to a Bloom filter. A run with an invalid verdict, no `CITED:` line
@@ -40,6 +45,12 @@ handbook needs nothing tuned.
 3. **Hot.** The section is then every chunk the Bloom filter reports, in handbook order, still with
    line numbers. It is the same text for every request until another chunk is admitted, so a provider's
    prompt-prefix cache applies to it.
+
+4. **Exploring.** A run's citation teaches only chunks the run was sent, so a hot block alone could
+   never grow. With probability `hot_explore` a request past warm-up gets the whole handbook again
+   (mode `explore`), and what it cites may be any passage. The coin is a seeded hash of the task
+   input: the same request explores in every process and under `hot_random` too, so reruns are
+   reproducible.
 
 What the two sketches guarantee (`nanoagent.plugin.sketches`, `nanoagent.plugin.hotset`):
 
@@ -64,7 +75,8 @@ All under `harness` in a `nanoagent plugin agent` run config:
 | `policy` | `"off"` | `off`, `full`, `hot` or `hot_random` (quote `"off"`: YAML reads a bare `off` as false, which also means off) |
 | `policy_file` | `src/plugin/data/policy.txt` | the handbook, a path inside the plugin folder |
 | `hot_state` | none | the directory that keeps what is learned; required by `hot` and `hot_random` |
-| `hot_min_count` | `2` | citations before a chunk is admitted (one stray citation admits nothing) |
+| `hot_min_count` | by labels | citations before a chunk is admitted: `2` for cited labels (one stray citation admits nothing), `1` for external ones |
+| `hot_explore` | by labels | probability that a request past warm-up gets the whole handbook: `0.1` for cited labels, `0` for external ones |
 | `hot_bloom_p` | `0.01` | the Bloom filter's false-positive rate |
 | `hot_min_decisions` | `8` | verified decisions to learn from before the hot block is sent |
 | `hot_labels` | `cited` | `cited`: the agent names the lines and a valid run teaches the hot set. `external`: the handbook is shown as written, nothing is asked of the agent and the run teaches nothing |
@@ -102,9 +114,35 @@ harness > nanoagent.harness.nanoagent.NanoAgentConfig:
   hot_state: runs/hot-state/hot
 ```
 
+## Switching it on and off
+
+The switch is one field, in the run config or on the command line after `--` (slimconfig's
+`key=value` overrides), so one config file serves the baseline and every arm:
+
+```sh
+nanoagent plugin agent config=run.yaml home=runs/off  -- harness.policy=off     # stock NanoAgent
+nanoagent plugin agent config=run.yaml home=runs/full -- harness.policy=full    # the whole handbook
+nanoagent plugin agent config=run.yaml home=runs/hot  -- harness.policy=hot harness.hot_state=runs/hot-state
+nanoagent plugin agent config=run.yaml home=runs/null -- harness.policy=hot_random harness.hot_state=runs/hot-state
+```
+
+To install the fork where it will run (Python 3.12 or later; `uv` or `pip`):
+
+```sh
+uv venv --python 3.12 && uv pip install "git+https://github.com/tejassaboo/nanoagent.git@production#subdirectory=nanoagent"
+.venv/bin/nanoagent plugin        # prints the plugin commands
+```
+
+In three sentences: the harness stores, per handbook, a count-min sketch of how often each passage
+was cited by a verified decision and a Bloom filter of the passages cited often enough. It runs where
+`nanoagent plugin agent` builds the agent's system prompt (the selection) and after the verifier's
+verdict (the learning). It cuts context by sending the passages in the filter in place of the whole
+handbook, which is most of every request.
+
 `nanoagent plugin agent config=run.yaml home=runs/case-017` then prints one `policy:` line to
 `run.log` and stores the same record in `messages.json` under `final_metrics.extra.policy`: the mode
-(`full`, `warmup`, `hot` or `random`), the chunks and handbook words sent, the hot chunks, the
+(`full`, `warmup`, `hot`, `random` or `explore`, with `explored` true or false), the chunks and
+handbook words sent, the hot chunks, the
 decisions learned so far, the parameters and the sketches' sizes, and under `learned` what the run
 taught (or why it taught nothing).
 
@@ -113,14 +151,15 @@ taught (or why it taught nothing).
 `nanoagent.plugin.hotset.learn(directory, handbook, ranges, params)` takes line ranges from any
 source. An evaluation that holds authored labels (for each case, the handbook lines its answer rests
 on) runs with `hot_labels: external` and, after each run whose `verdict.json` is valid, calls `learn`
-with that case's ranges and the run's `hot_state` directory and parameters:
+with that case's ranges and the run's `hot_state` directory and parameters (for external labels the
+harness uses `min_count=1` unless `hot_min_count` is set):
 
 ```python
 from pathlib import Path
 from nanoagent.plugin import handbook, hotset
 
 book = handbook.read(Path("plugins/acme-flight-policy"))
-hotset.learn(Path("runs/hot-state/hot"), book, [(120, 135), (410, 412)], hotset.HotParams())
+hotset.learn(Path("runs/hot-state/hot"), book, [(120, 135), (410, 412)], hotset.HotParams(min_count=1))
 ```
 
 `hot_random` reads a state and never changes it. Point its `hot_state` at the directory a `hot` arm
@@ -130,10 +169,19 @@ hotset.learn(Path("runs/hot-state/hot"), book, [(120, 135), (410, 412)], hotset.
 
 - A passage no earlier decision cited is not in the hot set; a request that needs one is answered
   without it.
-- How accurately an agent cites the lines it used has not been measured. A `CITED:` line that names a
-  wide range admits every chunk in it once it is cited `hot_min_count` times.
-- Once the hot block is sent, a run's citation teaches only chunks the run was sent, so with cited
-  labels the hot set stops growing; external labels are not limited that way.
+- Citations are noisy labels. In one check (DeepSeek V4 Flash, two handbooks, 47 runs) every run
+  yielded a citation, but only about 45% of the cited chunks were ones the scenario's author marked
+  as needed, and about 62% of the needed chunks were cited; a third of the runs named the line only
+  in the looser sentence forms. A citation that names a wide range admits every chunk in it once it
+  is cited `hot_min_count` times, which is why the cited default is 2.
+- With cited labels the hot set grows only through exploring requests, one in ten by default; each
+  costs a whole handbook. External labels are not limited that way, and do not explore.
+- The exploration coin belongs to the request, not to its arrival: a request that is repeated (a
+  benchmark's second pass) explores every time or never. A passage needed only by requests whose coin
+  says no is not learned from citations.
+- The threshold and the exploration rate were chosen offline on authored labels (ten handbooks):
+  external labels with a threshold of 1 sent every needed passage to 73% of requests past warm-up in
+  14% of the words on a first pass (55% in 8% with a threshold of 2), and 93% in 16% by a third pass.
 - The run's provenance graph shows the task's system prompt without the policy section; the section
   follows from the run's `policy` record.
 - At the size of one handbook (hundreds of chunks) the exact twin picks the same chunks in a few

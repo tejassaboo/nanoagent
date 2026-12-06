@@ -41,12 +41,18 @@ class NanoAgentConfig(Config):
     # The fields below are read by "hot" and "hot_random" only (nanoagent.plugin.hotset).
     # The directory that keeps what is learned, one file per handbook; shared by concurrent runs.
     hot_state: str | None = None
-    hot_min_count: int = 2  # a chunk is admitted to the hot set once it has been cited this often
+    # A chunk is admitted to the hot set once it has been cited this often. Null: 2 for cited labels
+    # (one stray citation admits nothing), 1 for external ones.
+    hot_min_count: int | None = None
     hot_bloom_p: float = 0.01  # the false-positive rate of the hot set's Bloom filter
     hot_min_decisions: int = 8  # verified decisions to learn from before the hot block is sent
     # Where the lines a decision rests on come from: "cited" (the agent names them, and a valid run
     # teaches the hot set) or "external" (the caller of nanoagent.plugin.hotset.learn supplies them).
     hot_labels: str = "cited"
+    # The probability that a request past warm-up is sent the whole handbook, so that its citation
+    # can teach a passage outside the hot block; the coin is a seeded hash of the task input.
+    # Null: 0.1 for cited labels, 0 for external ones (which reach every passage anyway).
+    hot_explore: float | None = None
     hot_twin: str = "sketch"  # or "exact": an exact counter and set in place of the two sketches
     hot_seed: int = 0  # selects the sketches' hash functions and hot_random's order
 

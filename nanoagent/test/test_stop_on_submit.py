@@ -40,9 +40,11 @@ def call(name: str, value: str, content: str | None = None) -> Reply:
     return Reply(content=content, tool_calls=[ToolCall(id=f"{name}-{value}", name=name, arguments=json.dumps({"value": value}))])
 
 
-def agent_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: Scripted, harness_lines: str = "", *, code: int = 0) -> Path:
+def agent_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: Scripted, harness_lines: str = "", *, code: int = 0, overrides: list[str] | None = None
+) -> Path:
     """Run the echo plugin's task as an agent task through ``nanoagent plugin agent`` with ``model`` and the
-    extra ``harness_lines``; returns the run folder. The task's input is "hello", and its verifier accepts only
+    extra ``harness_lines`` (``overrides`` are ``key=value`` arguments after ``--``); returns the run folder. The task's input is "hello", and its verifier accepts only
     that value as the output; ``code`` is the exit code the run must end with (1 for an invalid verdict)."""
     from nanoagent.cli import plugin as cli
     from nanoagent.runtime.model import Model
@@ -65,7 +67,7 @@ def agent_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: Scripted, 
     )
     monkeypatch.setattr(sys, "argv", ["nanoagent", "plugin", "agent"])
     with pytest.raises(SystemExit) as exit_:
-        cli.main(["agent", f"config={config}", f"home={home}"])
+        cli.main(["agent", f"config={config}", f"home={home}", *(["--", *overrides] if overrides else [])])
     assert exit_.value.code == code, (home / "run.log").read_text()
     return home
 

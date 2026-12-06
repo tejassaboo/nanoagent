@@ -15,6 +15,12 @@ the selection is the whole handbook (``warmup``). After that it is every chunk t
 handbook order (``hot``): the same block for every request until the next chunk is admitted, so a
 provider's prompt-prefix cache applies to it.
 
+**Exploring.** A hot block made of cited chunks can only ever be cited again: a passage outside it is never
+seen, so never cited, so never admitted. :func:`explores` is the randomized way out (epsilon-greedy): once
+hot, a request is sent the whole handbook with probability ``explore``, and what that run cites can be
+any passage. The coin is a seeded hash of the request, so the same request explores under the same seed
+in every process, and it is the same for ``hot`` and for the random null.
+
 **Guarantees.** The count-min sketch never undercounts, so a chunk cited ``min_count`` times is always
 admitted; it overcounts by at most ``epsilon * total`` with probability ``1 - delta``
 (:data:`CMS_EPSILON`, :data:`CMS_DELTA`; ``total`` is the number of chunk citations so far), so past about
@@ -153,7 +159,7 @@ class HotSet:
 class Selection:
     """What to send of a handbook, and the state it was chosen from."""
 
-    mode: str  # "warmup" (the whole handbook), "hot" or "random"
+    mode: str  # "warmup" or "explore" (the whole handbook), "hot" or "random"
     chunk_ids: tuple[int, ...] | None  # the chunks to send; None for the whole handbook
     hot_ids: tuple[int, ...]  # the chunks the hot set reports, whatever is sent
     decisions: int  # decisions learned from when the selection was made
@@ -244,12 +250,21 @@ def random_chunks(handbook: Handbook, words: int, seed: int) -> list[int]:
     return sorted(kept)
 
 
-def select(state: HotSet, handbook: Handbook, *, random: bool = False) -> Selection:
+def explores(seed: int, request: str, probability: float) -> bool:
+    """The exploration coin for ``request`` (any text that identifies it, e.g. the task input): true with
+    probability ``probability`` over requests, and always the same for one request and seed."""
+    return stable_hash(request, f"hot:{seed}:explore", 0) < probability * 2**64
+
+
+def select(state: HotSet, handbook: Handbook, *, random: bool = False, explore: bool = False) -> Selection:
     """What to send given ``state``: the whole handbook during warm-up, then the hot chunks, or with
-    ``random`` as many words of random chunks as the hot chunks hold."""
+    ``random`` as many words of random chunks as the hot chunks hold. ``explore`` (this request's
+    :func:`explores` coin) sends the whole handbook in place of either once warm-up is over."""
     hot = tuple(state.hot(handbook))
     if state.decisions < state.params.min_decisions or not hot:
         return Selection("warmup", None, hot, state.decisions)
+    if explore:
+        return Selection("explore", None, hot, state.decisions)
     if not random:
         return Selection("hot", hot, hot, state.decisions)
     words = sum(handbook.chunks[i].words for i in hot)

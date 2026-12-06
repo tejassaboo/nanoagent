@@ -220,8 +220,11 @@ class PluginAgent(Run):
 
     def main(self) -> int:
         manifest, task = _task(self.config, {"agent", "decide"})
+        arguments = _arguments(self.config.arguments, task)
         # None when harness.policy is off: the prompt is then the task's own, and nothing is recorded.
-        policy = None if policy_name(self.config.harness.policy) == "off" else Policy(self.config.harness, manifest.root, task.runner)
+        policy = None
+        if policy_name(self.config.harness.policy) != "off":
+            policy = Policy(self.config.harness, manifest.root, task.runner, request=json.dumps(arguments, sort_keys=True))
         if policy is not None:
             print(f"policy: {json.dumps(policy.record(), sort_keys=True)}")
 
@@ -254,7 +257,7 @@ class PluginAgent(Run):
             run_task(
                 manifest,
                 task,
-                _arguments(self.config.arguments, task),
+                arguments,
                 Path(self.layout.workspace),
                 make_agent=make_agent,
                 make_decider=make_decider,

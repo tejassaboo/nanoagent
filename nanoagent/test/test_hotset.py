@@ -241,3 +241,26 @@ def test_citing_one_copy_of_a_repeated_passage_does_not_count_for_the_other(tmp_
     learned = hotset.learn(tmp_path, book, [(5, 5)], HotParams())
     assert (learned.chunk_ids, learned.admitted_ids) == ((2,), ())
     assert hotset.load(tmp_path, book, HotParams()).hot(book) == []
+
+
+def test_the_exploration_coin_is_seeded_fair_and_the_same_in_every_process() -> None:
+    requests = [f"request {i}" for i in range(20_000)]
+    for probability in (0.05, 0.1, 0.5):
+        share = sum(hotset.explores(0, request, probability) for request in requests) / len(requests)
+        assert abs(share - probability) < 0.01, (probability, share)
+    assert not any(hotset.explores(0, request, 0.0) for request in requests) and all(hotset.explores(0, request, 1.0) for request in requests)
+    coins = [hotset.explores(0, request, 0.1) for request in requests[:500]]
+    assert coins == [hotset.explores(0, request, 0.1) for request in requests[:500]] != [hotset.explores(1, request, 0.1) for request in requests[:500]]
+    script = "from nanoagent.plugin import hotset; print([hotset.explores(0, f'request {i}', 0.1) for i in range(500)])"
+    for hashseed in ("0", "77"):
+        out = subprocess.run([sys.executable, "-c", script], env={**os.environ, "PYTHONHASHSEED": hashseed}, capture_output=True, text=True, check=True).stdout
+        assert out.strip() == str(coins)
+
+
+def test_an_exploring_selection_is_the_whole_handbook_only_after_the_warm_up(tmp_path: Path) -> None:
+    cold = HotSet.empty(BOOK, HotParams())
+    assert hotset.select(cold, BOOK, explore=True).mode == "warmup"
+    warm = taught(tmp_path, decisions(20), HotParams())
+    for random_null in (False, True):
+        selection = hotset.select(warm, BOOK, random=random_null, explore=True)
+        assert (selection.mode, selection.chunk_ids, selection.hot_ids) == ("explore", None, hotset.select(warm, BOOK).hot_ids)

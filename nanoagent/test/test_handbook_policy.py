@@ -25,7 +25,25 @@ A, B, C = BOOK.chunks[3], BOOK.chunks[10], BOOK.chunks[20]
 @pytest.mark.parametrize(
     ("text", "ranges"),
     [
-        ("CITED: 120-135, 410-412", [(120, 135), (410, 412)]),
+        ("CITED: 121-135, 410-412", [(121, 135), (410, 412)]),
+        ("CITED lines: 726-732 (Emergency Home Visits).", [(726, 732)]),
+        ("Let me write CITED: 589-604.", [(589, 604)]),
+        ("CITED lines: 472-496 (Air Transportation), specifically 477-481.\nLet me write CITED: 472-496.", [(472, 496)]),
+        ("The return home visits section is lines 687-718. Also lines 212-216 and 286-291. I'll cite 687-718.", [(687, 718)]),
+        ("Let me cite 480-481 (upgrade when no economy seat) and 108-111 (conservation of funds). Let me write it.", [(480, 481), (108, 111)]),
+        ("Let me cite 472-504 (Air Transportation) and 108-111 (Conservation of Funds).\nBook offer 12.", [(472, 504), (108, 111)]),
+        ('Let me reconsider the format. "CITED: 120-135, 410-412". I\'ll cite the return home visits section: 687-718.', []),
+        ('The format is "CITED: 120-135, 410-412". I\'ll cite 687-718.', [(687, 718)]),
+        ("CITED: 120-135, 410-412", []),
+        ("I'll cite 100-110. No wait, that's the wrong section. I'll cite 200-210.", [(200, 210)]),
+        ("Let me write CITED: 100-110. Hmm, no. Let me write CITED: 200-210.", [(200, 210)]),
+        ("I'll cite 3 reasons why this is in policy.", []),
+        ("I'll cite 450 USD as the fare cap. Let me cite 2 options: flight 219 at 9:30.", []),
+        ("I will cite lines 12 and 14.", [(12, 12), (14, 14)]),
+        ("Draft:\nCITED: 100-110\nI could also cite 200-210 instead.", [(100, 110)]),
+        ("CITED:\n\n589-604", []),
+        ("Let me write the CITED line. The cited lines should be the ones the decision rests on.", []),
+        ("I will cite the fare rule. Flight 219 leaves at 9.", []),
         ("I book the cheaper fare.\nCITED: 7\nSubmitting now.", [(7, 7)]),
         ("**CITED:** lines 12 to 14; line 30 and 41–43.", [(12, 14), (30, 30), (41, 43)]),
         ("cited: [9-3], `15`", [(3, 9), (15, 15)]),
@@ -34,7 +52,7 @@ A, B, C = BOOK.chunks[3], BOOK.chunks[10], BOOK.chunks[20]
         ("CITED: 12-14 (lodging caps), 30 — the fare rule", [(12, 14), (30, 30)]),
         ("**CITED**: 12-14", [(12, 14)]),
         ("> - CITED: 8.", [(8, 8)]),
-        ("I have not cited: 3, 4 anywhere.\nRules uncited: 7", []),
+        ("I have not cited: 3, 4 anywhere.\nRules uncited: 7. UNCITED: 9", []),
         ("CITED: 2026-12-07, 15:30, 1.5", []),
         ("CITED: none", []),
         ("CITED:", []),
@@ -56,6 +74,14 @@ def test_the_citation_is_the_last_assistant_message_that_has_one() -> None:
     ]
     assert cited_ranges(messages) == [(3, 4)]
     assert cited_ranges(messages[:1] + messages[2:]) == [] == cited_ranges([])
+
+
+def test_a_citation_left_in_the_reasoning_beside_a_submit_call_is_read() -> None:
+    silent = {"role": "assistant", "content": None, "reasoning_content": "Book it.\n\nCITED: 472-504, 835-842\n\nLet me finalize.", "tool_calls": [{}]}
+    assert cited_ranges([{"role": "assistant", "content": "CITED: 1"}, silent]) == [(472, 504), (835, 842)]
+    spoken = silent | {"content": "CITED: 9"}
+    assert cited_ranges([spoken]) == [(9, 9)]  # the message's own text comes first
+    assert cited_ranges([{"role": "assistant", "content": "", "reasoning_content": "no citation here"}]) == []
 
 
 def plugin(tmp_path: Path, text: str = TEXT) -> None:
@@ -123,7 +149,8 @@ def test_a_hot_run_warms_up_on_the_numbered_handbook_and_a_valid_run_teaches_wha
     assert f"\n{A.first}| {BOOK.lines[A.first - 1]}\n" in section
     record = record_of(home)
     assert (record["mode"], record["chunks_sent"], record["words_sent"], record["decisions"], record["hot_chunks"]) == ("warmup", None, BOOK.words, 0, [])
-    assert record["params"] == {"hot_min_count": 2, "hot_bloom_p": 0.01, "hot_min_decisions": 2, "hot_twin": "sketch", "hot_seed": 0}
+    assert record["params"] == {"hot_min_count": 2, "hot_bloom_p": 0.01, "hot_min_decisions": 2, "hot_twin": "sketch", "hot_seed": 0, "hot_explore": 0.1}
+    assert record["explored"] is False
     assert record["structures"]["counter"]["width"] == 272 and record["structures"]["members"]["capacity"] == len(BOOK.chunks)
     assert record["labels"] == "cited" and record["state"] == str(hotset.state_path(tmp_path / "state", BOOK))
     assert record["learned"] == {"taught": True, "cited": [[A.first, A.last], [B.first, B.first]], "chunks": [3, 10], "admitted": [], "decisions": 1}
@@ -208,12 +235,13 @@ def test_external_labels_show_the_handbook_as_written_and_are_taught_through_lea
     home = agent_run(tmp_path, monkeypatch, model, lines)
     assert model.requests[0][0]["content"].endswith(f"\n\n## {TITLE}\n\n{TEXT.strip()}")
     assert record_of(home)["learned"] == {"taught": False, "reason": "hot_labels is external"}
-    params = HotParams(min_decisions=2)
-    for ranges in ([(A.first, A.last)], [(A.first, A.first), (B.first, B.last)], [(B.last, B.last)]):  # e.g. authored labels
+    params = HotParams(min_decisions=2, min_count=1)  # external labels admit at the first citation unless told otherwise
+    for ranges in ([(A.first, A.last)], [(B.last, B.last)]):  # e.g. authored labels
         hotset.learn(tmp_path / "state", BOOK, ranges, params)
     model = submitting()
     record = record_of(agent_run(tmp_path, monkeypatch, model, lines))
-    assert (record["mode"], record["chunks_sent"], record["decisions"]) == ("hot", [3, 10], 3)
+    assert (record["mode"], record["chunks_sent"], record["decisions"]) == ("hot", [3, 10], 2)
+    assert (record["params"]["hot_min_count"], record["params"]["hot_explore"], record["explored"]) == (1, 0.0, False)
     assert model.requests[0][0]["content"].endswith(f"\n\n## {TITLE}\n\n{BOOK.show([3, 10])}")
     assert "| " not in BOOK.show([3, 10]) and CITE_INSTRUCTION not in model.requests[0][0]["content"]
 
@@ -226,6 +254,7 @@ def test_external_labels_show_the_handbook_as_written_and_are_taught_through_lea
         ("  policy: hot\n  hot_state: s\n  hot_labels: guessed\n", "harness.hot_labels 'guessed'"),
         ("  policy: hot\n  hot_state: s\n  hot_twin: fuzzy\n", "hot_twin 'fuzzy'"),
         ("  policy: hot\n  hot_state: s\n  hot_bloom_p: 1.5\n", "hot_bloom_p must be between 0 and 1"),
+        ("  policy: hot\n  hot_state: s\n  hot_explore: 1.5\n", "hot_explore must be between 0 and 1"),
         ("  policy: full\n  policy_file: missing.txt\n", "missing.txt"),
     ],
 )
@@ -243,11 +272,11 @@ def test_cited_labels_need_an_agent_task(tmp_path: Path) -> None:
     from nanoagent.plugin.policy import Policy
 
     plugin(tmp_path)
-    harness = SimpleNamespace(policy="hot", policy_file=DEFAULT_FILE, hot_state=str(tmp_path / "s"), hot_labels="cited", hot_min_count=2, hot_bloom_p=0.01, hot_min_decisions=8, hot_twin="sketch", hot_seed=0)
+    harness = SimpleNamespace(policy="hot", policy_file=DEFAULT_FILE, hot_state=str(tmp_path / "s"), hot_labels="cited", hot_min_count=None, hot_bloom_p=0.01, hot_min_decisions=8, hot_twin="sketch", hot_seed=0, hot_explore=None)
     with pytest.raises(ValueError, match="needs an agent task"):
-        Policy(harness, tmp_path / "plugin", "decide")
+        Policy(harness, tmp_path / "plugin", "decide", request="{}")
     harness.hot_labels = "external"
-    assert Policy(harness, tmp_path / "plugin", "decide").add_to("Decide.") == f"Decide.\n\n## {TITLE}\n\n{TEXT.strip()}"
+    assert Policy(harness, tmp_path / "plugin", "decide", request="{}").add_to("Decide.") == f"Decide.\n\n## {TITLE}\n\n{TEXT.strip()}"
 
 
 def test_in_hot_mode_a_range_across_a_gap_does_not_teach_the_chunks_the_run_never_saw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -281,3 +310,52 @@ def test_a_state_that_cannot_be_updated_is_recorded_and_the_run_stands(tmp_path:
     learned = record_of(home)["learned"]
     assert learned["taught"] is False and "use another hot_state directory" in learned["reason"]
     assert json.loads((home / "verdict.json").read_text())["valid"] is True
+
+
+REQUEST = json.dumps({"value": "hello"}, sort_keys=True)  # the task input agent_run gives, as the run identifies it
+EXPLORING = next(seed for seed in range(100) if hotset.explores(seed, REQUEST, 0.1))
+EXPLOITING = next(seed for seed in range(100) if not hotset.explores(seed, REQUEST, 0.1))
+
+
+@pytest.mark.parametrize("policy", ["hot", "hot_random"])
+def test_an_exploring_request_gets_the_whole_handbook_and_can_teach_a_chunk_outside_the_hot_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str) -> None:
+    plugin(tmp_path)
+    modes = {}
+    for seed in (EXPLORING, EXPLOITING):
+        fields = {"hot_seed": seed, "hot_state": tmp_path / str(seed)}
+        for _ in range(2):
+            hotset.learn(tmp_path / str(seed), BOOK, [(A.first, A.first), (C.first, C.first)], HotParams(min_decisions=2, seed=seed))
+        for _ in range(2):  # twice: the coin is the request's, so it falls the same way each time
+            model = submitting(f"CITED: {B.first}")
+            record = record_of(agent_run(tmp_path, monkeypatch, model, hot(tmp_path, policy, **fields)))
+            modes.setdefault(seed, []).append((record["mode"], record["explored"], record["chunks_sent"] is None))
+            if record["explored"]:
+                assert model.requests[0][0]["content"].endswith(f"{CITE_INSTRUCTION}\n\n{BOOK.show(numbered=True)}")
+                assert record["words_sent"] == BOOK.words and record["hot_chunks"] == [3, 20]
+    sent = "random" if policy == "hot_random" else "hot"
+    assert modes == {EXPLORING: [("explore", True, True)] * 2, EXPLOITING: [(sent, False, False)] * 2}
+    learned = hotset.load(tmp_path / str(EXPLORING), BOOK, HotParams(min_decisions=2, seed=EXPLORING)).hot(BOOK)
+    assert learned == ([3, 10, 20] if policy == "hot" else [3, 20])  # hot_random explores too, and still never learns
+
+
+def test_exploration_follows_its_probability_and_waits_for_the_warm_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin(tmp_path)
+    always = hot(tmp_path, hot_explore=1.0)
+    assert record_of(agent_run(tmp_path, monkeypatch, submitting(), always))["mode"] == "warmup"
+    for _ in range(2):
+        hotset.learn(tmp_path / "state", BOOK, [(A.first, A.first)], HotParams(min_decisions=2))
+    assert record_of(agent_run(tmp_path, monkeypatch, submitting(), always))["mode"] == "explore"
+    for _ in range(2):
+        hotset.learn(tmp_path / "never", BOOK, [(A.first, A.first)], HotParams(min_decisions=2, seed=EXPLORING))
+    never = record_of(agent_run(tmp_path, monkeypatch, submitting(), hot(tmp_path, hot_explore=0.0, hot_seed=EXPLORING, hot_state=tmp_path / "never")))
+    assert (never["mode"], never["explored"], never["params"]["hot_explore"]) == ("hot", False, 0.0)  # a seed that would explore at 0.1
+
+
+def test_the_policy_is_switched_on_from_the_command_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin(tmp_path)
+    stock = submitting()
+    agent_run(tmp_path, monkeypatch, stock)
+    switched = submitting()
+    home = agent_run(tmp_path, monkeypatch, switched, overrides=["harness.policy=hot", f"harness.hot_state={tmp_path / 'state'}", "harness.stop_on_submit=true"])
+    assert record_of(home)["policy"] == "hot" and len(switched.requests) == 1
+    assert switched.requests[0][0]["content"].startswith(stock.requests[0][0]["content"] + f"\n\n## {TITLE}\n\n")
