@@ -44,8 +44,9 @@ from nanoagent.plugin.authoring import check_plugin, migrate
 from nanoagent.plugin.dataflow import Decider
 from nanoagent.plugin.manifest import TaskDefinition
 from nanoagent.plugin.package import pack
+from nanoagent.plugin.policy import Policy, policy_name
 from nanoagent.plugin.scaffold import create_plugin
-from nanoagent.plugin.tasks import ModelDecider, run_task
+from nanoagent.plugin.tasks import ModelDecider, TaskOutcome, run_task
 from nanoagent.plugin.verifier import Verification
 from nanoagent.runtime.build import build_agent
 from nanoagent.runtime.config import AgentDefinitionConfig
@@ -219,11 +220,18 @@ class PluginAgent(Run):
 
     def main(self) -> int:
         manifest, task = _task(self.config, {"agent", "decide"})
+        # None when harness.policy is off: the prompt is then the task's own, and nothing is recorded.
+        policy = None if policy_name(self.config.harness.policy) == "off" else Policy(self.config.harness, manifest.root, task.runner)
+        if policy is not None:
+            print(f"policy: {json.dumps(policy.record(), sort_keys=True)}")
+
+        def with_policy(system_prompt: str) -> str:
+            return system_prompt if policy is None else policy.add_to(system_prompt)
 
         def make_agent(system_prompt: str) -> Agent:
             definition = AgentDefinitionConfig(
                 model=self.config.llm.runtime(),
-                agent=self.config.harness.runtime(system_prompt=system_prompt),
+                agent=self.config.harness.runtime(system_prompt=with_policy(system_prompt)),
                 tools=[],
                 tools_dir=None,
                 allowed_tools=None,
@@ -236,7 +244,7 @@ class PluginAgent(Run):
             harness = self.config.harness
             return ModelDecider(
                 Model.from_config(self.config.llm.runtime()),
-                system_prompt,
+                with_policy(system_prompt),
                 max_steps=harness.max_steps,
                 cost_limit=harness.cost_limit,
                 token_limit=harness.token_limit,
@@ -258,17 +266,29 @@ class PluginAgent(Run):
         )
         self.layout.result = PluginResult(plugin=manifest.id, task=task.id, output=outcome.output)
         self.layout.reference = PluginReference(tool=task.reference, response=outcome.reference)
-        self.layout.messages = AtifTrajectory.from_dict(
-            to_atif(
-                outcome.agent,
-                session_id=str(uuid.uuid4()),
-                harness="nanoagent",
-                harness_version=__version__,
-                model=self.config.llm.model,
-            )
+        trajectory = to_atif(
+            outcome.agent,
+            session_id=str(uuid.uuid4()),
+            harness="nanoagent",
+            harness_version=__version__,
+            model=self.config.llm.model,
         )
+        if policy is not None:
+            trajectory["final_metrics"]["extra"]["policy"] = self._policy_record(policy, outcome)
+        self.layout.messages = AtifTrajectory.from_dict(trajectory)
         self.layout.verdict = _verdict(task, outcome.verdict)
         return 0 if self.layout.verdict.valid else 1
+
+
+    @staticmethod
+    def _policy_record(policy: Policy, outcome: TaskOutcome) -> dict[str, Any]:
+        """What the run sent of its handbook and, for a hot set, what the finished run taught it."""
+        record = policy.record()
+        learned = policy.learn(outcome.agent.messages if outcome.agent is not None else [], outcome.verdict.valid)
+        if learned is not None:
+            record["learned"] = learned
+            print(f"policy learned: {json.dumps(learned, sort_keys=True)}")
+        return record
 
 
 class PluginOpenRouterAgent(PluginAgent):

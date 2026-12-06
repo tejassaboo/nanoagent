@@ -1,0 +1,283 @@
+"""``harness.policy`` (nanoagent.plugin.policy): the citation line, the section each policy adds to a plugin
+agent's system prompt, what a run records and what a verified run teaches the hot set."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from nanoagent.core.agent import Reply
+from nanoagent.plugin import hotset, load_manifest
+from nanoagent.plugin.handbook import DEFAULT_FILE, Handbook
+from nanoagent.plugin.hotset import HotParams
+from nanoagent.plugin.policy import CITE_INSTRUCTION, TITLE, cited_ranges, parse_citation
+from nanoagent.plugin.tasks import task_prompt
+from test_handbook import handbook_text
+from test_stop_on_submit import Scripted, agent_run, call
+
+TEXT = handbook_text(sections=12)
+BOOK = Handbook.parse(TEXT)
+A, B, C = BOOK.chunks[3], BOOK.chunks[10], BOOK.chunks[20]
+
+
+@pytest.mark.parametrize(
+    ("text", "ranges"),
+    [
+        ("CITED: 120-135, 410-412", [(120, 135), (410, 412)]),
+        ("I book the cheaper fare.\nCITED: 7\nSubmitting now.", [(7, 7)]),
+        ("**CITED:** lines 12 to 14; line 30 and 41–43.", [(12, 14), (30, 30), (41, 43)]),
+        ("cited: [9-3], `15`", [(3, 9), (15, 15)]),
+        ("CITED: 5-9\nOn reflection:\nCITED: 20-22", [(20, 22)]),
+        ("CITED: section 3.1.2, 44, the lodging table, 12-x, -5, 50-", [(44, 44)]),
+        ("CITED: 12-14 (lodging caps), 30 — the fare rule", [(12, 14), (30, 30)]),
+        ("**CITED**: 12-14", [(12, 14)]),
+        ("> - CITED: 8.", [(8, 8)]),
+        ("I have not cited: 3, 4 anywhere.\nRules uncited: 7", []),
+        ("CITED: 2026-12-07, 15:30, 1.5", []),
+        ("CITED: none", []),
+        ("CITED:", []),
+        ("The decision rests on lines 120-135.", []),
+        ("", []),
+    ],
+)
+def test_the_citation_line_is_parsed_and_junk_is_dropped(text: str, ranges: list[tuple[int, int]]) -> None:
+    assert parse_citation(text) == ranges
+
+
+def test_the_citation_is_the_last_assistant_message_that_has_one() -> None:
+    messages = [
+        {"role": "system", "content": "CITED: 1-2"},
+        {"role": "assistant", "content": "CITED: 3-4", "tool_calls": []},
+        {"role": "tool", "content": "CITED: 5-6"},
+        {"role": "assistant", "content": None},
+        {"role": "assistant", "content": "Submitted. CITED: nothing new"},
+    ]
+    assert cited_ranges(messages) == [(3, 4)]
+    assert cited_ranges(messages[:1] + messages[2:]) == [] == cited_ranges([])
+
+
+def plugin(tmp_path: Path, text: str = TEXT) -> None:
+    """Give the plugin ``agent_run`` makes in ``tmp_path`` a handbook."""
+    path = tmp_path / "plugin" / DEFAULT_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def stock_prompt(tmp_path: Path) -> list[dict]:
+    manifest = load_manifest(tmp_path / "plugin")
+    system, user = task_prompt(manifest, manifest.task("echo"), {"value": "hello"})
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def submitting(cite: str | None = None, value: str = "hello") -> Scripted:
+    return Scripted(call("submit", value, cite), Reply(content="Submitted."))
+
+
+def record_of(home: Path) -> dict:
+    return json.loads((home / "messages.json").read_text())["final_metrics"]["extra"]["policy"]
+
+
+def hot(tmp_path: Path, policy: str = "hot", **fields) -> str:
+    lines = {"policy": policy, "hot_state": tmp_path / "state", "hot_min_decisions": 2} | fields
+    return "".join(f"  {key}: {value}\n" for key, value in lines.items())
+
+
+@pytest.mark.parametrize("lines", ["", '  policy: "off"\n', "  policy: off\n"], ids=["unset", "quoted", "bare"])
+def test_with_the_policy_off_the_run_is_the_stock_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lines: str) -> None:
+    model = submitting()
+    home = agent_run(tmp_path, monkeypatch, model, lines)  # the plugin has no handbook, and none is looked for
+    assert model.requests[0] == stock_prompt(tmp_path)
+    assert json.loads((home / "messages.json").read_text())["final_metrics"]["extra"] == {"cost": 0.0, "stop_reason": "answer"}
+    assert "\npolicy: " not in (home / "run.log").read_text()
+
+
+def test_full_adds_the_whole_handbook_as_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model = submitting()
+    plugin(tmp_path)
+    home = agent_run(tmp_path, monkeypatch, model, "  policy: full\n")
+    [system, user] = stock_prompt(tmp_path)
+    assert model.requests[0] == [{"role": "system", "content": f"{system['content']}\n\n## {TITLE}\n\n{TEXT.strip()}"}, user]
+    expected = {
+        "policy": "full", "handbook_file": DEFAULT_FILE, "handbook_sha256": BOOK.sha256, "handbook_words": BOOK.words,
+        "handbook_chunks": len(BOOK.chunks), "mode": "full", "chunks_sent": None, "words_sent": BOOK.words,
+    }  # fmt: skip
+    assert record_of(home) == expected
+    assert f"policy: {json.dumps(expected, sort_keys=True)}" in (home / "run.log").read_text()
+
+
+def test_the_handbook_file_can_be_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agent_run(tmp_path, monkeypatch, submitting())  # makes the plugin
+    (tmp_path / "plugin" / "src" / "rules.txt").write_text("Fly economy.\n", encoding="utf-8")
+    home = agent_run(tmp_path, monkeypatch, submitting(), "  policy: full\n  policy_file: src/rules.txt\n")
+    assert record_of(home)["handbook_file"] == "src/rules.txt" and record_of(home)["handbook_words"] == 2
+
+
+def test_a_hot_run_warms_up_on_the_numbered_handbook_and_a_valid_run_teaches_what_it_cited(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin(tmp_path)
+    model = submitting(f"The fare rule applies.\nCITED: {A.first}-{A.last}, {B.first}")
+    home = agent_run(tmp_path, monkeypatch, model, hot(tmp_path))
+    section = model.requests[0][0]["content"].removeprefix(stock_prompt(tmp_path)[0]["content"])
+    assert section == f"\n\n## {TITLE}\n\n{CITE_INSTRUCTION}\n\n{BOOK.show(numbered=True)}"
+    assert f"\n{A.first}| {BOOK.lines[A.first - 1]}\n" in section
+    record = record_of(home)
+    assert (record["mode"], record["chunks_sent"], record["words_sent"], record["decisions"], record["hot_chunks"]) == ("warmup", None, BOOK.words, 0, [])
+    assert record["params"] == {"hot_min_count": 2, "hot_bloom_p": 0.01, "hot_min_decisions": 2, "hot_twin": "sketch", "hot_seed": 0}
+    assert record["structures"]["counter"]["width"] == 272 and record["structures"]["members"]["capacity"] == len(BOOK.chunks)
+    assert record["labels"] == "cited" and record["state"] == str(hotset.state_path(tmp_path / "state", BOOK))
+    assert record["learned"] == {"taught": True, "cited": [[A.first, A.last], [B.first, B.first]], "chunks": [3, 10], "admitted": [], "decisions": 1}
+    assert "policy learned: " in (home / "run.log").read_text()
+    assert hotset.load(tmp_path / "state", BOOK, HotParams(min_decisions=2)).decisions == 1
+
+
+def test_after_enough_verified_runs_only_the_hot_chunks_are_sent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin(tmp_path)
+    agent_run(tmp_path, monkeypatch, submitting(f"CITED: {A.first}, {B.first}"), hot(tmp_path))
+    second = agent_run(tmp_path, monkeypatch, submitting(f"CITED: {A.last}, {C.first}"), hot(tmp_path))
+    assert record_of(second)["mode"] == "warmup" and record_of(second)["learned"]["admitted"] == [3]
+    model = submitting(f"CITED: {A.first}")
+    third = agent_run(tmp_path, monkeypatch, model, hot(tmp_path))
+    numbered = "\n".join(f"{n}| {BOOK.lines[n - 1]}" for n in range(A.first, A.last + 1))
+    assert model.requests[0][0]["content"] == f"{stock_prompt(tmp_path)[0]['content']}\n\n## {TITLE}\n\n{CITE_INSTRUCTION}\n\n{numbered}"
+    record = record_of(third)
+    assert (record["mode"], record["chunks_sent"], record["hot_chunks"], record["words_sent"], record["decisions"]) == ("hot", [3], [3], A.words, 2)
+    assert record["learned"] == {"taught": True, "cited": [[A.first, A.first]], "chunks": [3], "admitted": [], "decisions": 3}
+    again = submitting()
+    agent_run(tmp_path, monkeypatch, again, hot(tmp_path))
+    assert again.requests[0] == model.requests[0]  # the same block for the next request: a cacheable prefix
+
+
+def test_the_exact_twin_sends_the_same_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin(tmp_path)
+    prompts = []
+    for twin in ("sketch", "exact"):
+        fields = {"hot_twin": twin, "hot_state": tmp_path / twin}
+        for cite in (f"CITED: {A.first}, {B.first}", f"CITED: {A.first}, {B.last}, {C.first}"):
+            agent_run(tmp_path, monkeypatch, submitting(cite), hot(tmp_path, **fields))
+        model = submitting()
+        home = agent_run(tmp_path, monkeypatch, model, hot(tmp_path, **fields))
+        assert (record_of(home)["mode"], record_of(home)["chunks_sent"]) == ("hot", [3, 10])
+        prompts.append(model.requests[0])
+    assert prompts[0] == prompts[1]
+    assert record_of(home)["structures"] == {"counter": "exact", "members": "exact"}
+
+
+@pytest.mark.parametrize(
+    ("cite", "value", "code", "reason"),
+    [
+        (f"CITED: {A.first}", "wrong", 1, "the verdict is not valid"),
+        ("I used the fare rule.", "hello", 0, "the agent's messages have no CITED line with a line range"),
+        ("CITED: 99999", "hello", 0, "the cited lines are in no chunk the run was sent"),
+    ],
+)
+def test_a_run_that_is_invalid_or_cites_nothing_teaches_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cite: str, value: str, code: int, reason: str) -> None:
+    plugin(tmp_path)
+    home = agent_run(tmp_path, monkeypatch, submitting(cite, value), hot(tmp_path), code=code)
+    learned = record_of(home)["learned"]
+    assert (learned["taught"], learned["reason"]) == (False, reason)
+    assert not hotset.state_path(tmp_path / "state", BOOK).exists()
+
+
+def test_hot_random_sends_seeded_random_chunks_of_the_hot_blocks_size_and_never_learns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin(tmp_path)
+    warm = submitting(f"CITED: {A.first}")
+    home = agent_run(tmp_path, monkeypatch, warm, hot(tmp_path, "hot_random"))
+    assert record_of(home)["mode"] == "warmup" and CITE_INSTRUCTION in warm.requests[0][0]["content"]
+    assert record_of(home)["learned"] == {"taught": False, "reason": "hot_random never changes the hot set"}
+    assert not (tmp_path / "state").exists()
+    for _ in range(2):  # the hot arm, or a script holding labels, fills the state hot_random reads
+        hotset.learn(tmp_path / "state", BOOK, [(A.first, A.first), (B.first, B.first), (C.first, C.first)], HotParams(min_decisions=2))
+    stored = hotset.state_path(tmp_path / "state", BOOK).read_bytes()
+    model = submitting(f"CITED: {A.first}")
+    record = record_of(agent_run(tmp_path, monkeypatch, model, hot(tmp_path, "hot_random")))
+    budget = A.words + B.words + C.words
+    assert (record["mode"], record["hot_chunks"], record["decisions"]) == ("random", [3, 10, 20], 2)
+    assert record["chunks_sent"] == hotset.random_chunks(BOOK, budget, 0) != [3, 10, 20]
+    assert 0 < record["words_sent"] <= budget
+    assert model.requests[0][0]["content"].endswith(f"{CITE_INSTRUCTION}\n\n{BOOK.show(record['chunks_sent'], numbered=True)}")
+    assert hotset.state_path(tmp_path / "state", BOOK).read_bytes() == stored
+    other = record_of(agent_run(tmp_path, monkeypatch, submitting(), hot(tmp_path, "hot_random", hot_seed=1, hot_state=tmp_path / "none")))
+    assert other["mode"] == "warmup"  # another seed is another state: nothing learned there yet
+
+
+def test_external_labels_show_the_handbook_as_written_and_are_taught_through_learn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin(tmp_path)
+    lines = hot(tmp_path, hot_labels="external")
+    model = submitting(f"CITED: {C.first}")
+    home = agent_run(tmp_path, monkeypatch, model, lines)
+    assert model.requests[0][0]["content"].endswith(f"\n\n## {TITLE}\n\n{TEXT.strip()}")
+    assert record_of(home)["learned"] == {"taught": False, "reason": "hot_labels is external"}
+    params = HotParams(min_decisions=2)
+    for ranges in ([(A.first, A.last)], [(A.first, A.first), (B.first, B.last)], [(B.last, B.last)]):  # e.g. authored labels
+        hotset.learn(tmp_path / "state", BOOK, ranges, params)
+    model = submitting()
+    record = record_of(agent_run(tmp_path, monkeypatch, model, lines))
+    assert (record["mode"], record["chunks_sent"], record["decisions"]) == ("hot", [3, 10], 3)
+    assert model.requests[0][0]["content"].endswith(f"\n\n## {TITLE}\n\n{BOOK.show([3, 10])}")
+    assert "| " not in BOOK.show([3, 10]) and CITE_INSTRUCTION not in model.requests[0][0]["content"]
+
+
+@pytest.mark.parametrize(
+    ("lines", "message"),
+    [
+        ("  policy: warm\n", "unknown harness.policy 'warm'"),
+        ("  policy: hot\n", "needs harness.hot_state"),
+        ("  policy: hot\n  hot_state: s\n  hot_labels: guessed\n", "harness.hot_labels 'guessed'"),
+        ("  policy: hot\n  hot_state: s\n  hot_twin: fuzzy\n", "hot_twin 'fuzzy'"),
+        ("  policy: hot\n  hot_state: s\n  hot_bloom_p: 1.5\n", "hot_bloom_p must be between 0 and 1"),
+        ("  policy: full\n  policy_file: missing.txt\n", "missing.txt"),
+    ],
+)
+def test_a_wrong_setting_stops_the_run_before_any_model_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lines: str, message: str) -> None:
+    plugin(tmp_path)
+    model = submitting()
+    with pytest.raises((ValueError, FileNotFoundError), match=message):
+        agent_run(tmp_path, monkeypatch, model, lines)
+    assert model.requests == []
+
+
+def test_cited_labels_need_an_agent_task(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from nanoagent.plugin.policy import Policy
+
+    plugin(tmp_path)
+    harness = SimpleNamespace(policy="hot", policy_file=DEFAULT_FILE, hot_state=str(tmp_path / "s"), hot_labels="cited", hot_min_count=2, hot_bloom_p=0.01, hot_min_decisions=8, hot_twin="sketch", hot_seed=0)
+    with pytest.raises(ValueError, match="needs an agent task"):
+        Policy(harness, tmp_path / "plugin", "decide")
+    harness.hot_labels = "external"
+    assert Policy(harness, tmp_path / "plugin", "decide").add_to("Decide.") == f"Decide.\n\n## {TITLE}\n\n{TEXT.strip()}"
+
+
+def test_in_hot_mode_a_range_across_a_gap_does_not_teach_the_chunks_the_run_never_saw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin(tmp_path)
+    params = HotParams(min_decisions=2)
+    for _ in range(2):
+        hotset.learn(tmp_path / "state", BOOK, [(A.first, A.first), (C.first, C.first)], params)
+    for _ in range(2):  # the run sees chunks 3 and 20 and cites everything from the first line of one to the last of the other
+        home = agent_run(tmp_path, monkeypatch, submitting(f"CITED: {A.first}-{C.last}"), hot(tmp_path))
+        assert (record_of(home)["mode"], record_of(home)["learned"]["chunks"]) == ("hot", [3, 20])
+    assert hotset.load(tmp_path / "state", BOOK, params).hot(BOOK) == [3, 20]
+    home = agent_run(tmp_path, monkeypatch, submitting(f"CITED: {B.first}"), hot(tmp_path))
+    assert record_of(home)["learned"]["reason"] == "the cited lines are in no chunk the run was sent"
+
+
+def test_a_state_that_cannot_be_updated_is_recorded_and_the_run_stands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin(tmp_path)
+
+    def other_lane_wrote_first(messages, tools) -> None:  # a lane with other parameters fills the state mid-run
+        hotset.learn(tmp_path / "state", BOOK, [(A.first, A.first)], HotParams(twin="exact", min_decisions=2))
+
+    model = submitting(f"CITED: {A.first}")
+    query = model.query
+
+    async def racing(messages, tools, on_delta=None, **_):
+        other_lane_wrote_first(messages, tools)
+        return await query(messages, tools)
+
+    model.query = racing
+    home = agent_run(tmp_path, monkeypatch, model, hot(tmp_path))
+    learned = record_of(home)["learned"]
+    assert learned["taught"] is False and "use another hot_state directory" in learned["reason"]
+    assert json.loads((home / "verdict.json").read_text())["valid"] is True

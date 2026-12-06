@@ -165,6 +165,9 @@ Their config names the plugin, the task, and the task's `key=value` arguments.
   tasks. It adds `llm` (Bedrock, or OpenRouter in a
   `PluginOpenRouterAgentConfig`) and `harness` (the loop's limits) to the
   config, and `reference.json` and `messages.json` (ATIF) to the run folder.
+  `harness.policy` can end the agent's system prompt with the plugin's handbook,
+  whole or only the passages earlier verified runs rested on
+  ([docs/plans/handbook-hot-set.md](docs/plans/handbook-hot-set.md)); it is off by default.
 
 Every run folder holds `workspace/`, `result.json` (the task's output) and
 `verdict.json` (the `verify_task` verdict), and the run exits 1 unless the verdict is valid. A plugin may write

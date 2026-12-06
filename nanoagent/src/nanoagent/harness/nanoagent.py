@@ -31,6 +31,24 @@ class NanoAgentConfig(Config):
     # End a plugin agent task at its first accepted submit, instead of asking the model once more for
     # a closing answer (one model call fewer per task). Only `nanoagent plugin agent` reads it.
     stop_on_submit: bool = False
+    # The handbook text a plugin agent's system prompt ends with (nanoagent.plugin.policy; the docs
+    # are docs/plans/handbook-hot-set.md). "off" adds nothing, "full" the plugin's whole handbook,
+    # "hot" the chunks earlier verified runs cited (the whole handbook until enough are learned) and
+    # "hot_random" as many words of random chunks, the control. Quote "off" in YAML.
+    policy: str = "off"
+    # The handbook, a path inside the plugin folder.
+    policy_file: str = "src/plugin/data/policy.txt"
+    # The fields below are read by "hot" and "hot_random" only (nanoagent.plugin.hotset).
+    # The directory that keeps what is learned, one file per handbook; shared by concurrent runs.
+    hot_state: str | None = None
+    hot_min_count: int = 2  # a chunk is admitted to the hot set once it has been cited this often
+    hot_bloom_p: float = 0.01  # the false-positive rate of the hot set's Bloom filter
+    hot_min_decisions: int = 8  # verified decisions to learn from before the hot block is sent
+    # Where the lines a decision rests on come from: "cited" (the agent names them, and a valid run
+    # teaches the hot set) or "external" (the caller of nanoagent.plugin.hotset.learn supplies them).
+    hot_labels: str = "cited"
+    hot_twin: str = "sketch"  # or "exact": an exact counter and set in place of the two sketches
+    hot_seed: int = 0  # selects the sketches' hash functions and hot_random's order
 
     def runtime(self, *, system_prompt: str) -> AgentConfig:
         return AgentConfig(
