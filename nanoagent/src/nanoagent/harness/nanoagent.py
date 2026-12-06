@@ -28,6 +28,9 @@ class NanoAgentConfig(Config):
     skills: str | None = MISSING
     context_files: list[str] = MISSING
     events: str | None = MISSING
+    # End a plugin agent task at its first accepted submit, instead of asking the model once more for
+    # a closing answer (one model call fewer per task). Only `nanoagent plugin agent` reads it.
+    stop_on_submit: bool = False
 
     def runtime(self, *, system_prompt: str) -> AgentConfig:
         return AgentConfig(

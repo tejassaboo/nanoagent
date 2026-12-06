@@ -17,7 +17,7 @@ and each tool result's error flag are inlined onto the messages, so there are no
         ...
       ],
       "answer": str,
-      "stop_reason": str,         # a StopReason value (answer | max_steps_reached | cost_limit | token_limit | interrupted | error; "running" while mid-run)
+      "stop_reason": str,         # a StopReason value (answer | submitted | max_steps_reached | cost_limit | token_limit | interrupted | error; "running" while mid-run)
       "steps": int,
       "usage": {...},             # accumulated token counts
       "cost": float,
