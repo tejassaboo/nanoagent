@@ -21,6 +21,13 @@ hot, a request is sent the whole handbook with probability ``explore``, and what
 any passage. The coin is a seeded hash of the request, so the same request explores under the same seed
 in every process, and it is the same for ``hot`` and for the random null.
 
+**Adapting.** :func:`observe` counts, per handbook, how many runs that were sent the hot block failed and
+how many that were sent the whole handbook did (:data:`OUTCOME_GROUPS`). :func:`explore_rate` raises the
+exploration probability by ``beta`` times the excess of the first failure rate over the second: the whole
+handbook fails too (the model errs), so only the excess says the hot block is missing passages. The
+counters are separate from ``decisions``, are written only by a caller that adapts, and are absent from a
+state no such caller has touched.
+
 **Guarantees.** The count-min sketch never undercounts, so a chunk cited ``min_count`` times is always
 admitted; it overcounts by at most ``epsilon * total`` with probability ``1 - delta``
 (:data:`CMS_EPSILON`, :data:`CMS_DELTA`; ``total`` is the number of chunk citations so far), so past about
@@ -66,6 +73,8 @@ from nanoagent.plugin.sketches import BloomFilter, Counter, CountMinSketch, Exac
 CMS_EPSILON, CMS_DELTA = 0.01, 0.01  # a 272 x 5 table
 TWINS = ("sketch", "exact")
 STATE_VERSION = 1
+# A run's mode -> the outcome counter it belongs to: the hot block was sent, or the whole handbook was.
+OUTCOME_GROUPS = {"hot": "hot", "warmup": "full", "explore": "full"}
 
 
 @dataclass(frozen=True)
@@ -93,6 +102,7 @@ class HotSet:
     def __init__(self, handbook_sha256: str, chunks: int, params: HotParams) -> None:
         self.handbook_sha256, self.chunks, self.params = handbook_sha256, chunks, params
         self.decisions = 0
+        self.outcomes: dict[str, list[int]] = {"hot": [0, 0], "full": [0, 0]}  # group -> [runs, failures]
         exact = params.twin == "exact"
         self.counter: Counter = ExactCounter() if exact else CountMinSketch(CMS_EPSILON, CMS_DELTA, f"hot:{params.seed}:count")
         self.members: Membership = ExactSet() if exact else BloomFilter(max(1, chunks), params.bloom_p, f"hot:{params.seed}:member")
@@ -131,7 +141,7 @@ class HotSet:
         }
 
     def dump(self) -> dict[str, Any]:
-        return {
+        data = {
             "version": STATE_VERSION,
             "handbook_sha256": self.handbook_sha256,
             "chunks": self.chunks,
@@ -141,6 +151,9 @@ class HotSet:
             "counter": self.counter.dump(),
             "members": self.members.dump(),
         }
+        # Only a state some run's outcome was recorded in carries the counters, so one that never adapts
+        # is the same bytes as before the counters existed.
+        return data | {"outcomes": self.outcomes} if any(runs for runs, _ in self.outcomes.values()) else data
 
     @classmethod
     def load(cls, data: dict[str, Any]) -> HotSet:
@@ -149,6 +162,8 @@ class HotSet:
         params = HotParams(**data["params"])
         loaded = cls(data["handbook_sha256"], data["chunks"], params)
         loaded.decisions = data["decisions"]
+        for group, (runs, failures) in data.get("outcomes", {}).items():
+            loaded.outcomes[group] = [int(runs), int(failures)]
         exact = params.twin == "exact"
         loaded.counter = (ExactCounter if exact else CountMinSketch).load(data["counter"])
         loaded.members = (ExactSet if exact else BloomFilter).load(data["members"])
@@ -235,6 +250,34 @@ def learn(directory: Path, handbook: Handbook, ranges: Iterable[tuple[int, int]]
         admitted = set(state.learn(handbook.chunks[i].fingerprint for i in cited))
         _replace(path, state.dump())
     return Learned(tuple(cited), tuple(i for i in cited if handbook.chunks[i].fingerprint in admitted), state.decisions)
+
+
+def observe(directory: Path, handbook: Handbook, params: HotParams, mode: str, failed: bool) -> dict[str, list[int]]:
+    """Count one finished run that was sent ``mode`` (a key of :data:`OUTCOME_GROUPS`) and whether it
+    ``failed``, in ``handbook``'s state in ``directory``; returns the counters after it. ``decisions`` and
+    the hot set are untouched. Safe to call from several processes at once."""
+    group = OUTCOME_GROUPS[mode]
+    directory.mkdir(parents=True, exist_ok=True)
+    path = state_path(directory, handbook)
+    with _locked(path.with_suffix(".lock")):
+        state = load(directory, handbook, params)
+        state.outcomes[group][0] += 1
+        state.outcomes[group][1] += bool(failed)
+        _replace(path, state.dump())
+    return state.outcomes
+
+
+def explore_rate(explore: float, beta: float, most: float, min_runs: int, outcomes: dict[str, list[int]]) -> float:
+    """The exploration probability given the outcome counters:
+    ``clip(explore + beta * max(0, f_hot - f_full), explore, most)``, where ``f_hot`` and ``f_full`` are
+    the failure rates of the runs sent the hot block and of those sent the whole handbook. It is
+    ``explore`` while ``beta`` is 0 or either group has fewer than ``min_runs`` runs, and never below
+    ``explore`` (a ``most`` under ``explore`` changes nothing)."""
+    (hot_runs, hot_failures), (full_runs, full_failures) = outcomes["hot"], outcomes["full"]
+    if beta <= 0 or min(hot_runs, full_runs) < max(1, min_runs):
+        return explore
+    excess = max(0.0, hot_failures / hot_runs - full_failures / full_runs)
+    return max(explore, min(explore + beta * excess, most))
 
 
 def random_chunks(handbook: Handbook, words: int, seed: int) -> list[int]:

@@ -55,6 +55,13 @@ class NanoAgentConfig(Config):
     # can teach a passage outside the hot block; the coin is a seeded hash of the task input.
     # Null: 0.1 for cited labels, 0 for external ones (which reach every passage anyway).
     hot_explore: float | None = None
+    # Adaptive exploration (0: off). The rate becomes hot_explore + hot_explore_adapt * (the failure
+    # rate of this handbook's runs sent the hot block, minus that of its runs sent the whole handbook),
+    # kept between hot_explore and hot_explore_max, once both kinds have hot_adapt_min_runs runs. A
+    # failure is an invalid verdict or a run without a submit; "hot" runs count theirs in hot_state.
+    hot_explore_adapt: float = 0.0
+    hot_explore_max: float = 0.5
+    hot_adapt_min_runs: int = 5
     hot_twin: str = "sketch"  # or "exact": an exact counter and set in place of the two sketches
     hot_seed: int = 0  # selects the sketches' hash functions and hot_random's order
 

@@ -84,6 +84,9 @@ All under `harness` in a `nanoagent plugin agent` run config:
 | `hot_min_decisions` | `8` | verified decisions to learn from before the hot block is sent |
 | `hot_labels` | `cited` | `cited`: the agent names the lines and a valid run teaches the hot set. `external`: the handbook is shown as written, nothing is asked of the agent and the run teaches nothing |
 | `hot_twin` | `sketch` | `exact` swaps both sketches for exact structures |
+| `hot_explore_adapt` | `0` | adaptive exploration, off at `0`: how much of the hot block's excess failure rate is added to `hot_explore` (see below) |
+| `hot_explore_max` | `0.5` | the most the adapted rate can reach |
+| `hot_adapt_min_runs` | `5` | runs needed of each kind (hot block sent, whole handbook sent) before the rate adapts |
 | `hot_seed` | `0` | selects the hash functions and `hot_random`'s order |
 | `stop_on_submit` | `false` | end the task at its first accepted submit, with no closing model call (independent of `policy`) |
 
@@ -116,6 +119,52 @@ harness > nanoagent.harness.nanoagent.NanoAgentConfig:
   policy: hot
   hot_state: runs/hot-state/hot
 ```
+
+## Adaptive exploration
+
+A fixed `hot_explore` spends the same share of whole-handbook requests whether the hot set is
+complete or missing passages. With `hot_explore_adapt` (beta) above 0 the rate follows the evidence:
+
+    eps = clip(hot_explore + beta * max(0, f_hot - f_full), hot_explore, hot_explore_max)
+
+- `f_hot` is the failure rate of this handbook's runs that were sent the hot block (mode `hot`).
+- `f_full` is the failure rate of its runs that were sent the whole handbook under this policy (modes
+  `warmup` and `explore`).
+- A failure is a run whose verdict is not valid, or one that ended without a submit.
+- Until both kinds have `hot_adapt_min_runs` runs the rate is `hot_explore`. It never goes below it.
+
+Why the difference and not `f_hot` alone: the whole handbook fails too (around one run in five in our
+smoke test), because the model errs. The raw failure rate would mostly track the model. The excess
+failure of the hot block over the whole handbook, on the same handbook and the same stream, is the
+part a missing passage can explain, and sending the whole handbook more often is what lets a citation
+reach that passage.
+
+What the signal is in practice: validity is the same acceptance signal that already gates learning. In
+a benchmark it is the task's verifier; in a deployment it stands for whatever accepts a decision (an
+approval, an audit), which may arrive late or not at all. Only "ended without a submit" is observable
+by the harness alone. Treat results with adaptation on as depending on that feedback being available.
+
+Mechanics:
+
+- The counters live in the handbook's state file as `outcomes: {"hot": [runs, failures], "full": [runs,
+  failures]}`, updated under the same lock and atomic replace as learning. They are separate from
+  `decisions`, which still counts learned decisions only.
+- Only `hot` runs write them, with cited and external labels alike, and only when beta is above 0. A
+  state no adapting run has touched has no `outcomes` key, and a state without one reads as zeros.
+- `hot_random` never writes. It computes the rate from the counters in the state it reads, so given the
+  same state and settings it draws the same coin as the `hot` run it is paired with. Run it before
+  the paired `hot` run on each request (the `hot` run changes the counters when it ends), or point it
+  at a copy taken at that moment.
+- With beta above 0 a run's `policy` record has an `exploration` object (`eps0`, `eps`, `adapted`,
+  `beta`, `eps_max`, `min_runs`, `hot_runs`, `hot_failures`, `f_hot`, `full_runs`, `full_failures`,
+  `f_full`: the values the coin used) and an `observed` object (what the run then counted); `run.log`
+  has a `policy observed:` line, also for a run that never submitted.
+- The rate a run uses comes from the counters as they were when it started; concurrent runs on one
+  state may therefore use a rate one or two outcomes old. No count is lost.
+
+When to set it: with cited labels, where the hot set grows only through exploration and a fixed 0.1
+can leave it stalled; `hot_explore_adapt: 1.0` adds one point of exploration per point of excess
+failure. Leave it at 0 for a fixed-rate arm, and whenever no acceptance signal reaches the harness.
 
 ## Switching it on and off
 

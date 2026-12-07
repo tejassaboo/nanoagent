@@ -264,3 +264,55 @@ def test_an_exploring_selection_is_the_whole_handbook_only_after_the_warm_up(tmp
     for random_null in (False, True):
         selection = hotset.select(warm, BOOK, random=random_null, explore=True)
         assert (selection.mode, selection.chunk_ids, selection.hot_ids) == ("explore", None, hotset.select(warm, BOOK).hot_ids)
+
+
+def test_the_exploration_rate_adds_the_excess_failure_of_the_hot_block_and_is_clipped() -> None:
+    def rate(hot: list[int], full: list[int], explore: float = 0.1, beta: float = 1.0, most: float = 0.5, min_runs: int = 5) -> float:
+        return hotset.explore_rate(explore, beta, most, min_runs, {"hot": hot, "full": full})
+
+    assert rate([10, 4], [10, 2]) == pytest.approx(0.1 + 0.4 - 0.2)
+    assert rate([10, 4], [10, 2], beta=0.5) == pytest.approx(0.2)
+    assert rate([10, 2], [10, 4]) == 0.1  # the hot block fails less: never below the base rate
+    assert rate([10, 10], [10, 0]) == 0.5 and rate([10, 10], [10, 0], most=1.0) == pytest.approx(1.0)  # clipped above
+    assert rate([10, 10], [10, 0], most=0.05) == 0.1  # a cap under the base rate changes nothing
+    assert rate([10, 10], [10, 0], beta=0.0) == 0.1  # off
+    assert rate([4, 4], [10, 0]) == 0.1 and rate([10, 10], [4, 0]) == 0.1 and rate([0, 0], [0, 0]) == 0.1  # too few runs of one kind
+    assert rate([5, 5], [5, 0]) == 0.5 and rate([1, 1], [1, 0], min_runs=1) == 0.5
+    assert rate([10, 10], [10, 0], explore=0.0, beta=0.3) == pytest.approx(0.3)
+
+
+def test_outcomes_are_counted_by_group_beside_the_decisions_and_survive_learning(tmp_path: Path) -> None:
+    params = HotParams()
+    hotset.learn(tmp_path, BOOK, [(1, 1)], params)
+    before = hotset.state_path(tmp_path, BOOK).read_bytes()
+    assert "outcomes" not in json.loads(before)  # a state nothing was observed in is what it always was
+    assert hotset.load(tmp_path, BOOK, params).outcomes == {"hot": [0, 0], "full": [0, 0]}
+    for mode, failed in [("hot", True), ("hot", False), ("warmup", False), ("explore", True), ("explore", False)]:
+        counted = hotset.observe(tmp_path, BOOK, params, mode, failed)
+    assert counted == {"hot": [2, 1], "full": [3, 1]}
+    hotset.learn(tmp_path, BOOK, [(1, 1)], params)
+    state = hotset.load(tmp_path, BOOK, params)
+    assert (state.outcomes, state.decisions) == ({"hot": [2, 1], "full": [3, 1]}, 2)
+    assert {k: v for k, v in state.dump().items() if k not in ("outcomes", "decisions", "citations", "counter", "members")} == {
+        k: v for k, v in json.loads(before).items() if k not in ("decisions", "citations", "counter", "members")
+    }
+    with pytest.raises(KeyError):
+        hotset.observe(tmp_path, BOOK, params, "random", True)  # the random null has no outcome group
+    hotset.observe(tmp_path / "new", BOOK, params, "warmup", True)  # a first outcome starts the state
+    assert (hotset.load(tmp_path / "new", BOOK, params).outcomes, hotset.load(tmp_path / "new", BOOK, params).decisions) == ({"hot": [0, 0], "full": [1, 1]}, 0)
+
+
+def test_concurrent_processes_lose_no_outcome_and_no_decision(tmp_path: Path) -> None:
+    script = (
+        "import sys; from pathlib import Path; from nanoagent.plugin import hotset; from nanoagent.plugin.handbook import Handbook\n"
+        "book = Handbook.parse(Path(sys.argv[1]).read_text()); worker = int(sys.argv[3])\n"
+        "for i in range(40):\n"
+        "    hotset.observe(Path(sys.argv[2]), book, hotset.HotParams(), 'hot' if (i + worker) % 2 else 'explore', i % 4 == 0)\n"
+        "    hotset.learn(Path(sys.argv[2]), book, [(1, 1)], hotset.HotParams())\n"
+    )
+    (tmp_path / "book.txt").write_text(handbook_text(), encoding="utf-8")
+    workers = [subprocess.Popen([sys.executable, "-c", script, str(tmp_path / "book.txt"), str(tmp_path / "shared"), str(n)], stderr=subprocess.PIPE, text=True) for n in range(6)]
+    for worker in workers:
+        assert worker.wait() == 0, worker.stderr.read()
+    state = hotset.load(tmp_path / "shared", BOOK, HotParams())
+    assert state.outcomes == {"hot": [120, 30], "full": [120, 30]} and state.decisions == 240

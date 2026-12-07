@@ -26,6 +26,13 @@ citation may admit any passage. The coin is a seeded hash of the task input
 (:func:`nanoagent.plugin.hotset.explores`): the same request explores in every process, under ``hot`` and
 ``hot_random`` alike.
 
+**Adapting.** With ``hot_explore_adapt`` above 0 the exploration rate rises with the excess of the failure
+rate of this handbook's runs sent the hot block over that of its runs sent the whole handbook
+(:func:`nanoagent.plugin.hotset.explore_rate`); a failure is an invalid verdict or a run that never
+submitted. A ``hot`` run then counts its own outcome in the state (:meth:`Policy.observe`), with cited and
+external labels alike; ``hot_random`` reads the counters, so it draws the same coin, and writes nothing.
+At 0, the default, nothing is counted and prompt, record and state are what they were without it.
+
 **Defaults by label source.** ``hot_min_count`` and ``hot_explore`` default by ``hot_labels``
 (:data:`LABEL_DEFAULTS`). Cited labels are noisy and limited to what was shown: a chunk is admitted at its
 second citation, and one request in ten explores. External labels are authored and reach any chunk: the
@@ -175,9 +182,17 @@ class Policy:
             twin=harness.hot_twin,
             seed=harness.hot_seed,
         )
+        self.adapt, self.explore_max, self.adapt_min_runs = harness.hot_explore_adapt, harness.hot_explore_max, harness.hot_adapt_min_runs
+        if self.adapt < 0 or not 0 <= self.explore_max <= 1 or self.adapt_min_runs < 1:
+            raise ValueError(
+                "harness.hot_explore_adapt must be >= 0, hot_explore_max between 0 and 1 and hot_adapt_min_runs >= 1, "
+                f"not {self.adapt}, {self.explore_max} and {self.adapt_min_runs}"
+            )
         self.directory = Path(harness.hot_state)
         self._state = hotset.load(self.directory, self.handbook, self.params)
-        coin = hotset.explores(self.params.seed, request, self.explore)
+        # hot_random reads the same counters from the same state, so it gets the same rate and the same coin.
+        self.explore_rate = hotset.explore_rate(self.explore, self.adapt, self.explore_max, self.adapt_min_runs, self._state.outcomes)
+        coin = hotset.explores(self.params.seed, request, self.explore_rate)
         self.selection = hotset.select(self._state, self.handbook, random=self.name == "hot_random", explore=coin)
 
     @property
@@ -213,6 +228,22 @@ class Policy:
         if self.selection.chunk_ids is not None:
             record["chunks_sent"] = list(self.selection.chunk_ids)
             record["words_sent"] = sum(book.chunks[i].words for i in self.selection.chunk_ids)
+        if self.adapt > 0:
+            (hot_runs, hot_failures), (full_runs, full_failures) = self._state.outcomes["hot"], self._state.outcomes["full"]
+            record["exploration"] = {
+                "eps0": self.explore,
+                "eps": self.explore_rate,
+                "adapted": self.explore_rate != self.explore,
+                "beta": self.adapt,
+                "eps_max": self.explore_max,
+                "min_runs": self.adapt_min_runs,
+                "hot_runs": hot_runs,
+                "hot_failures": hot_failures,
+                "f_hot": hot_failures / hot_runs if hot_runs else None,
+                "full_runs": full_runs,
+                "full_failures": full_failures,
+                "f_full": full_failures / full_runs if full_runs else None,
+            }
         return record | {
             "explored": self.selection.mode == "explore",
             "hot_chunks": list(self.selection.hot_ids),
@@ -222,6 +253,18 @@ class Policy:
             "params": {"hot_" + key: value for key, value in vars(self.params).items()} | {"hot_explore": self.explore},
             "structures": self._state.structures(),
         }
+
+    def observe(self, failed: bool) -> dict[str, Any] | None:
+        """Count this finished run's outcome for adaptive exploration; returns what was counted, or None
+        when nothing is (``hot_explore_adapt`` is 0, or the policy is not ``hot``: ``hot_random`` reads the
+        counters and never writes them). ``failed`` is an invalid verdict or a run that never submitted."""
+        if self.selection is None or self.name != "hot" or self.adapt <= 0:
+            return None
+        try:
+            outcomes = hotset.observe(self.directory, self.handbook, self.params, self.selection.mode, failed)
+        except (OSError, ValueError, KeyError) as error:  # the run stands; only this count is lost
+            return {"counted": False, "reason": f"the hot-set state could not be updated: {error}"}
+        return {"counted": True, "group": hotset.OUTCOME_GROUPS[self.selection.mode], "failed": failed, "outcomes": outcomes}
 
     def learn(self, messages: list[dict[str, Any]], valid: bool) -> dict[str, Any] | None:
         """Teach the hot set what a finished run cited, when it may; returns what happened for the run's

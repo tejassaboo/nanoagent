@@ -273,6 +273,8 @@ class PluginAgent(Run):
             # so a failed run can still be attributed to the mode it ran in.
             if policy is not None:
                 print(f"policy learned: {json.dumps({'taught': False, 'reason': 'no submit'}, sort_keys=True)}")
+                if (observed := policy.observe(failed=True)) is not None:  # a run that never submits is a failure
+                    print(f"policy observed: {json.dumps(observed, sort_keys=True)}")
             raise
         self.layout.result = PluginResult(plugin=manifest.id, task=task.id, output=outcome.output)
         self.layout.reference = PluginReference(tool=task.reference, response=outcome.reference)
@@ -298,6 +300,10 @@ class PluginAgent(Run):
         if learned is not None:
             record["learned"] = learned
             print(f"policy learned: {json.dumps(learned, sort_keys=True)}")
+        observed = policy.observe(failed=not outcome.verdict.valid)
+        if observed is not None:
+            record["observed"] = observed
+            print(f"policy observed: {json.dumps(observed, sort_keys=True)}")
         return record
 
 
