@@ -12,8 +12,8 @@ requests as before.
 
 ## What a run sends
 
-`harness.policy` adds one section, `## Company travel policy`, to the end of a plugin agent's system
-prompt (`nanoagent plugin agent`; the web host is not switched).
+`harness.policy` adds one section, headed `## <policy_title>` (default `Policy handbook`; the travel
+plugins set `Company travel policy`), to the end of a plugin agent's system prompt (`nanoagent plugin agent`; the web host is not switched).
 
 | `policy` | The section holds |
 |---|---|
@@ -74,6 +74,7 @@ All under `harness` in a `nanoagent plugin agent` run config:
 |---|---|---|
 | `policy` | `"off"` | `off`, `full`, `hot` or `hot_random` (quote `"off"`: YAML reads a bare `off` as false, which also means off) |
 | `policy_file` | `src/plugin/data/policy.txt` | the handbook, a path inside the plugin folder |
+| `policy_title` | `Policy handbook` | the section's heading; nothing else in the harness names the handbook's domain |
 | `hot_state` | none | the directory that keeps what is learned; required by `hot` and `hot_random` |
 | `hot_min_count` | by labels | citations before a chunk is admitted: `2` for cited labels (one stray citation admits nothing), `1` for external ones |
 | `hot_explore` | by labels | probability that a request past warm-up gets the whole handbook: `0.1` for cited labels, `0` for external ones |

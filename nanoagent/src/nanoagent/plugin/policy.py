@@ -52,7 +52,7 @@ from nanoagent.plugin.manifest import SUBMIT
 if TYPE_CHECKING:
     from nanoagent.harness.nanoagent import NanoAgentConfig
 
-TITLE = "Company travel policy"
+TITLE = "Policy handbook"  # the default harness.policy_title
 POLICIES = ("off", "full", "hot", "hot_random")
 LABELS = ("cited", "external")
 # hot_labels -> the (hot_min_count, hot_explore) used when the config leaves them null.
@@ -151,6 +151,7 @@ class Policy:
         if self.name not in POLICIES:
             raise ValueError(f"unknown harness.policy {harness.policy!r}: use one of {list(POLICIES)}")
         self.file = harness.policy_file
+        self.title = harness.policy_title.strip() or TITLE
         self.handbook = handbooks.read(root, self.file)
         self.labels: str | None = None
         self.selection: hotset.Selection | None = None
@@ -192,7 +193,7 @@ class Policy:
 
     def add_to(self, system_prompt: str) -> str:
         """``system_prompt`` followed by the policy section."""
-        return f"{system_prompt}\n\n## {TITLE}\n\n{self.section()}"
+        return f"{system_prompt}\n\n## {self.title}\n\n{self.section()}"
 
     def record(self) -> dict[str, Any]:
         """What this run sends, for its log and trajectory."""

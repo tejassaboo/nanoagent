@@ -38,6 +38,8 @@ class NanoAgentConfig(Config):
     policy: str = "off"
     # The handbook, a path inside the plugin folder.
     policy_file: str = "src/plugin/data/policy.txt"
+    # The heading the handbook section goes under; a plugin's domain names it (e.g. "Company travel policy").
+    policy_title: str = "Policy handbook"
     # The fields below are read by "hot" and "hot_random" only (nanoagent.plugin.hotset).
     # The directory that keeps what is learned, one file per handbook; shared by concurrent runs.
     hot_state: str | None = None

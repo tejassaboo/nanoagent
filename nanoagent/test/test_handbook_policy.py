@@ -272,7 +272,7 @@ def test_cited_labels_need_an_agent_task(tmp_path: Path) -> None:
     from nanoagent.plugin.policy import Policy
 
     plugin(tmp_path)
-    harness = SimpleNamespace(policy="hot", policy_file=DEFAULT_FILE, hot_state=str(tmp_path / "s"), hot_labels="cited", hot_min_count=None, hot_bloom_p=0.01, hot_min_decisions=8, hot_twin="sketch", hot_seed=0, hot_explore=None)
+    harness = SimpleNamespace(policy="hot", policy_file=DEFAULT_FILE, policy_title=TITLE, hot_state=str(tmp_path / "s"), hot_labels="cited", hot_min_count=None, hot_bloom_p=0.01, hot_min_decisions=8, hot_twin="sketch", hot_seed=0, hot_explore=None)
     with pytest.raises(ValueError, match="needs an agent task"):
         Policy(harness, tmp_path / "plugin", "decide", request="{}")
     harness.hot_labels = "external"
@@ -359,3 +359,19 @@ def test_the_policy_is_switched_on_from_the_command_line(tmp_path: Path, monkeyp
     home = agent_run(tmp_path, monkeypatch, switched, overrides=["harness.policy=hot", f"harness.hot_state={tmp_path / 'state'}", "harness.stop_on_submit=true"])
     assert record_of(home)["policy"] == "hot" and len(switched.requests) == 1
     assert switched.requests[0][0]["content"].startswith(stock.requests[0][0]["content"] + f"\n\n## {TITLE}\n\n")
+
+
+def test_policy_title_names_the_section_and_defaults_to_a_domain_free_heading(tmp_path):
+    """The heading is a setting: the travel plugins name their domain, the harness itself names none."""
+    from nanoagent.harness.nanoagent import NanoAgentConfig
+    from nanoagent.plugin.policy import Policy
+
+    plugin(tmp_path)
+
+    def heading(**title):
+        return Policy(NanoAgentConfig(policy="full", **title), tmp_path / "plugin", "decide", request="{}").add_to("Decide.")
+
+    assert TITLE == "Policy handbook"
+    assert heading() == f"Decide.\n\n## Policy handbook\n\n{TEXT.strip()}"
+    assert heading(policy_title="Company travel policy") == f"Decide.\n\n## Company travel policy\n\n{TEXT.strip()}"
+    assert heading(policy_title="  ") == heading()
