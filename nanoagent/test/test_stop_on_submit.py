@@ -133,4 +133,9 @@ def test_a_rejected_submit_is_fed_back_and_the_task_goes_on(tmp_path: Path, monk
     model = Scripted(rejected, call("submit", "hello"), Reply(content="never asked"))
     home = agent_run(tmp_path, monkeypatch, model, "  stop_on_submit: true\n")
     assert len(model.requests) == 2
+    assert model.requests[1][-1]["content"] == (
+        "Error: ValueError: the submit arguments do not match the schema (2 problems). Fix all of them in one call:\n"
+        "- value: missing required field\n"
+        '- wrong: unknown field. Fields here: "value"'
+    )
     assert json.loads((home / "result.json").read_text())["output"] == {"value": "hello"}

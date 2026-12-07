@@ -32,6 +32,7 @@ from nanoagent.plugin.dataflow import Answers, Decider, Question, answer_schema,
 from nanoagent.plugin.manifest import SUBMIT, PluginManifest, TaskDefinition
 from nanoagent.plugin.provenance import PARTS, LoopRecorder, NodeType, Provenance
 from nanoagent.plugin.runtime import PluginSession, call_tool_async, plugin_tools
+from nanoagent.plugin.schemacheck import violations, violations_message
 from nanoagent.plugin.verifier import Verification, verify_task
 from nanoagent.profiler import Profiler
 
@@ -69,6 +70,12 @@ class SubmitTool(Tool):
         self.output: dict[str, Any] | None = None
 
     def run(self, **arguments: Any) -> str:
+        # Every way the arguments break the task's output schema, in one error the model can act on
+        # (nanoagent.plugin.schemacheck); the error leaves the submission unaccepted, as before.
+        problems = violations(arguments, self._task.output)
+        if problems:
+            raise ValueError(violations_message(f"the {SUBMIT} arguments", problems))
+        # What a schema cannot say is still the output class's to refuse.
         build_output(arguments, self._task.output_type)
         self.output = arguments
         return "Submitted."

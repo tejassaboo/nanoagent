@@ -269,6 +269,34 @@ hotset.learn(Path("runs/hot-state/hot"), book, [(120, 135), (410, 412)], hotset.
 - `learn` counts each call as one decision. Calling it twice for one run counts that run twice.
 - The state's lock is `flock`, so learning needs a POSIX system.
 
+## A rejected submit says what to fix
+
+This is not part of the hot-set policy, and no setting turns it on or off: it holds for every agent
+task of every plugin, under `full`, `hot` and `hot_random` alike, so it does not differ between arms.
+
+When a `submit` call does not match the task's output schema, the error the model reads lists every
+problem at once, each led by its field's path, in place of the first one only:
+
+```
+Error: ValueError: the submit arguments do not match the schema (2 problems). Fix all of them in one call:
+- clause: value "60.040" is not allowed. Allowed values: "INTRODUCTION", "DEFINITIONS", …
+- legs[0].cabin: missing required field
+```
+
+- The lines come only from the task's own output schema (the JSON Schema of its output class in
+  `contract.py`, the same one the model is given as `submit`'s parameters), checked with `jsonschema`
+  (`nanoagent.plugin.schemacheck`). Nothing in NanoAgent names a plugin, a handbook or a field.
+- A line says one of: a value outside a closed list, with the values allowed (the first 80, then
+  "… and K more"); a missing field; an unknown field, with the fields there are; a wrong type, with
+  the one expected. Lines are sorted by path, so the same call always gets the same text.
+- A value the schema accepts is still built into the output class as before, and an error from that
+  step reaches the model unchanged.
+- Only the text of a rejection changed. A rejected submit is still an error result that submits
+  nothing: it does not end a `stop_on_submit` run, and a run with no accepted submit still ends as
+  "no submit". An accepted submit returns `Submitted.` and stores the same output as before.
+- Runs made before this change gave a model one problem per rejection and no list of allowed values.
+  Compare arms only among runs made on the same side of it.
+
 ## Comparing arms fairly
 
 - **Baseline.** The same-LLM baseline is `policy: full`: the plain handbook, no line numbers, no citation
