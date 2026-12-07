@@ -46,7 +46,7 @@ from nanoagent.plugin.manifest import TaskDefinition
 from nanoagent.plugin.package import pack
 from nanoagent.plugin.policy import Policy, policy_name
 from nanoagent.plugin.scaffold import create_plugin
-from nanoagent.plugin.tasks import ModelDecider, TaskOutcome, run_task
+from nanoagent.plugin.tasks import ModelDecider, TaskNotSubmitted, TaskOutcome, run_task
 from nanoagent.plugin.verifier import Verification
 from nanoagent.runtime.build import build_agent
 from nanoagent.runtime.config import AgentDefinitionConfig
@@ -253,20 +253,27 @@ class PluginAgent(Run):
                 token_limit=harness.token_limit,
             )
 
-        outcome = asyncio.run(
-            run_task(
-                manifest,
-                task,
-                arguments,
-                Path(self.layout.workspace),
-                make_agent=make_agent,
-                make_decider=make_decider,
-                timeout=self.config.timeout,
-                on_event=_print_event,
-                stage=lambda folder: stage_inputs(self.config.inputs, folder),
-                stop_on_submit=self.config.harness.stop_on_submit,
+        try:
+            outcome = asyncio.run(
+                run_task(
+                    manifest,
+                    task,
+                    arguments,
+                    Path(self.layout.workspace),
+                    make_agent=make_agent,
+                    make_decider=make_decider,
+                    timeout=self.config.timeout,
+                    on_event=_print_event,
+                    stage=lambda folder: stage_inputs(self.config.inputs, folder),
+                    stop_on_submit=self.config.harness.stop_on_submit,
+                )
             )
-        )
+        except TaskNotSubmitted:
+            # No verdict, so nothing is learned; say so in the log, beside the `policy:` line above,
+            # so a failed run can still be attributed to the mode it ran in.
+            if policy is not None:
+                print(f"policy learned: {json.dumps({'taught': False, 'reason': 'no submit'}, sort_keys=True)}")
+            raise
         self.layout.result = PluginResult(plugin=manifest.id, task=task.id, output=outcome.output)
         self.layout.reference = PluginReference(tool=task.reference, response=outcome.reference)
         trajectory = to_atif(

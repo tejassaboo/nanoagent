@@ -30,7 +30,8 @@ handbook needs nothing tuned.
 ## How the hot set is learned
 
 1. **Warm-up.** Until `hot_min_decisions` verified decisions have been learned (and while no chunk is
-   admitted), the agent gets the whole handbook. Every line starts with its line number, and the
+   admitted), the agent gets the whole handbook. With `hot_labels: cited` (the default) every line starts with its line
+number (never under `policy: full`, which always sends plain text), and the
    section asks for one line in the message that calls `submit`, such as `CITED: 120-135, 410-412`,
    naming the lines the decision rests on. The task, its tools and the submit schema are unchanged.
    The line is read from the agent's messages, or from the reasoning a reasoning model returns
@@ -61,10 +62,11 @@ What the two sketches guarantee (`nanoagent.plugin.sketches`, `nanoagent.plugin.
 - Both errors only add chunks. `hot_twin: exact` runs an exact counter and an exact set in their
   place; its prompts show what the errors changed.
 
-The state is one JSON file per handbook, named by the handbook's SHA-256, in the directory
-`hot_state`. Runs in separate processes may share it: an update holds a file lock and replaces the
+The state is one JSON file per handbook, `<first 16 hex digits of the handbook's SHA-256>.json`, in the
+directory `hot_state`. Runs in separate processes may share it: an update holds a file lock and replaces the
 file whole. A state belongs to its parameters (`hot_min_count`, `hot_bloom_p`, `hot_min_decisions`,
-`hot_twin`, `hot_seed`); opening it with others is an error, so give each arm its own directory.
+`hot_twin`, `hot_seed`); opening it with others is an error. Give each learning arm, and each repetition, its own directory; the one
+reader that should share a directory is `hot_random`, which only reads a `hot` arm's state (below).
 
 ## Settings
 
@@ -123,8 +125,8 @@ The switch is one field, in the run config or on the command line after `--` (sl
 ```sh
 nanoagent plugin agent config=run.yaml home=runs/off  -- harness.policy=off     # stock NanoAgent
 nanoagent plugin agent config=run.yaml home=runs/full -- harness.policy=full    # the whole handbook
-nanoagent plugin agent config=run.yaml home=runs/hot  -- harness.policy=hot harness.hot_state=runs/hot-state
-nanoagent plugin agent config=run.yaml home=runs/null -- harness.policy=hot_random harness.hot_state=runs/hot-state
+nanoagent plugin agent config=run.yaml home=runs/hot  -- harness.policy=hot harness.hot_state=runs/hot-state/hot
+nanoagent plugin agent config=run.yaml home=runs/null -- harness.policy=hot_random harness.hot_state=runs/hot-state/hot
 ```
 
 To install the fork where it will run (Python 3.12 or later; `uv` or `pip`):
@@ -190,3 +192,16 @@ hotset.learn(Path("runs/hot-state/hot"), book, [(120, 135), (410, 412)], hotset.
   accumulate, not a better selection.
 - `learn` counts each call as one decision. Calling it twice for one run counts that run twice.
 - The state's lock is `flock`, so learning needs a POSIX system.
+
+## Comparing arms fairly
+
+- **Baseline.** The same-LLM baseline is `policy: full`: the plain handbook, no line numbers, no citation
+  request. A cited `hot` arm pays for line numbers and the citation request while it warms up or explores
+  (11-15% more prompt tokens on the first call in the smoke test), so this baseline is the conservative
+  one. To isolate selection alone, add "full with citations": `policy: hot`, `hot_labels: cited`,
+  `hot_min_decisions` larger than the stream, which never leaves warm-up. Say which baseline a number uses.
+- **Same everything else.** Compared arms share the model, provider pin, `stop_on_submit`, `max_steps`
+  and `max_tokens`, and each learning arm starts from an empty `hot_state`.
+- **Cost.** `final_metrics.extra` in `messages.json` holds `cost` (from the configured token prices) and,
+  when OpenRouter reports them, `billed_cost_usd`, `upstream_cost_usd` and `providers`. Most of a long
+  stable prompt is billed at the cached rate, so dollar savings are smaller than token savings: report both.

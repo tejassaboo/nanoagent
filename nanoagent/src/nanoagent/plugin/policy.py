@@ -1,7 +1,7 @@
 """``harness.policy``: the handbook text a plugin agent's system prompt ends with.
 
 ``off`` (the default) adds nothing, so the run is the stock agent's, byte for byte. Any other value adds
-one section, ``## Company travel policy``, after the task's system prompt:
+one section, headed ``## <harness.policy_title>`` (default ``Policy handbook``), after the task's system prompt:
 
 ``full``        the plugin's whole handbook (:mod:`nanoagent.plugin.handbook`).
 ``hot``         the whole handbook while the handbook's hot set is warming up, then only its hot chunks

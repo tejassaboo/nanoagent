@@ -103,9 +103,25 @@ def to_atif(
             "total_completion_tokens": completion,
             "total_cached_tokens": cached,
             "total_steps": len(steps),
-            "extra": {"cost": result.cost, "stop_reason": result.stop_reason.value},
+            "extra": {"cost": result.cost, "stop_reason": result.stop_reason.value, **_billing(result)},
         },
     }
+
+
+def _billing(result: AgentResult) -> dict[str, Any]:
+    """What the provider reported charging and who served the run, when it reported them (OpenRouter does).
+
+    ``cost`` above is priced from the configured per-token rates; these are the provider's own figures,
+    so a run's record holds both. Nothing is added for a backend that reports neither."""
+    extra: dict[str, Any] = {}
+    for key, name in (("billed_cost_nanousd", "billed_cost_usd"), ("upstream_cost_nanousd", "upstream_cost_usd")):
+        if key in result.usage:
+            extra[name] = result.usage[key] / 1e9
+    calls = [call for step in (result.profile.steps if result.profile else ()) for call in step.model_calls]
+    providers = list(dict.fromkeys(call.provider for call in calls if call.provider))
+    if providers:
+        extra["providers"] = providers
+    return extra
 
 
 def _text_step(source: str, message: str) -> dict[str, Any]:

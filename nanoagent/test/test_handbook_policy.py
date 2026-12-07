@@ -375,3 +375,16 @@ def test_policy_title_names_the_section_and_defaults_to_a_domain_free_heading(tm
     assert heading() == f"Decide.\n\n## Policy handbook\n\n{TEXT.strip()}"
     assert heading(policy_title="Company travel policy") == f"Decide.\n\n## Company travel policy\n\n{TEXT.strip()}"
     assert heading(policy_title="  ") == heading()
+
+
+def test_a_run_without_a_submit_logs_its_mode_and_that_it_taught_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No verdict, so nothing is learned; run.log still says what the run was sent and why it taught nothing."""
+    plugin(tmp_path)
+    from nanoagent.plugin.tasks import TaskNotSubmitted
+
+    with pytest.raises(TaskNotSubmitted):
+        agent_run(tmp_path, monkeypatch, Scripted(Reply(content="I would book it.")), f"  policy: hot\n  hot_state: {tmp_path / 's'}\n")
+    home = max(tmp_path.glob("run-*/"), key=lambda folder: folder.stat().st_mtime)
+    log = (home / "run.log").read_text()
+    assert '"mode": "warmup"' in log
+    assert 'policy learned: {"reason": "no submit", "taught": false}' in log
