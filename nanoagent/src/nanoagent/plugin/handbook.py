@@ -2,7 +2,7 @@
 
 The handbook is one text file in the plugin folder, ``src/plugin/data/policy.txt`` unless the run's
 ``harness.policy_file`` names another (:func:`read`). Lines are numbered from 1 as ``text.split("\\n")``
-counts them, the numbers an editor shows.
+counts them, the numbers an editor shows; a CRLF or CR line end counts as one line end.
 
 A chunk is a run of consecutive non-blank lines. Blank lines separate chunks, and a run of more than
 :data:`MAX_CHUNK_WORDS` words is cut at line ends into pieces of at most that many words (one longer line
@@ -45,6 +45,7 @@ class Handbook:
 
     @classmethod
     def parse(cls, text: str) -> Handbook:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")  # as a text-mode read gives it: no line keeps a \r
         lines = tuple(text.split("\n"))
         return cls(text=text, lines=lines, chunks=tuple(_chunks(lines)), sha256=hashlib.sha256(text.encode()).hexdigest())
 

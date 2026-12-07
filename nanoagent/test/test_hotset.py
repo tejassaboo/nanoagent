@@ -266,53 +266,79 @@ def test_an_exploring_selection_is_the_whole_handbook_only_after_the_warm_up(tmp
         assert (selection.mode, selection.chunk_ids, selection.hot_ids) == ("explore", None, hotset.select(warm, BOOK).hot_ids)
 
 
-def test_the_exploration_rate_adds_the_excess_failure_of_the_hot_block_and_is_clipped() -> None:
-    def rate(hot: list[int], full: list[int], explore: float = 0.1, beta: float = 1.0, most: float = 0.5, min_runs: int = 5) -> float:
+def test_the_exploration_rate_adds_a_lower_bound_of_the_hot_blocks_excess_failure_and_is_clipped() -> None:
+    def rate(hot: list[float], full: list[float], explore: float = 0.1, beta: float = 1.0, most: float = 0.5, min_runs: int = 20) -> float:
         return hotset.explore_rate(explore, beta, most, min_runs, {"hot": hot, "full": full})
 
-    assert rate([10, 4], [10, 2]) == pytest.approx(0.1 + 0.4 - 0.2)
-    assert rate([10, 4], [10, 2], beta=0.5) == pytest.approx(0.2)
-    assert rate([10, 2], [10, 4]) == 0.1  # the hot block fails less: never below the base rate
-    assert rate([10, 10], [10, 0]) == 0.5 and rate([10, 10], [10, 0], most=1.0) == pytest.approx(1.0)  # clipped above
-    assert rate([10, 10], [10, 0], most=0.05) == 0.1  # a cap under the base rate changes nothing
-    assert rate([10, 10], [10, 0], beta=0.0) == 0.1  # off
-    assert rate([4, 4], [10, 0]) == 0.1 and rate([10, 10], [4, 0]) == 0.1 and rate([0, 0], [0, 0]) == 0.1  # too few runs of one kind
-    assert rate([5, 5], [5, 0]) == 0.5 and rate([1, 1], [1, 0], min_runs=1) == 0.5
-    assert rate([10, 10], [10, 0], explore=0.0, beta=0.3) == pytest.approx(0.3)
+    excess, bound = hotset.excess_failure({"hot": [40, 24], "full": [40, 8]}, 20)
+    error = (0.6 * 0.4 / 40 + 0.2 * 0.8 / 40) ** 0.5
+    assert (excess, bound) == (pytest.approx(0.4), pytest.approx(0.4 - hotset.ADAPT_Z * error)) and hotset.ADAPT_Z == 1.0
+    assert rate([40, 24], [40, 8]) == pytest.approx(0.1 + 0.4 - error)
+    assert rate([40, 24], [40, 8], beta=0.5) == pytest.approx(0.1 + 0.5 * (0.4 - error))
+    assert rate([40, 10], [40, 8]) == 0.1  # 25% against 20% on 40 runs each: within one standard error, so no rise
+    assert hotset.excess_failure({"hot": [40, 10], "full": [40, 8]}, 20)[1] < 0 < hotset.excess_failure({"hot": [40, 10], "full": [40, 8]}, 20)[0]
+    assert rate([40, 8], [40, 24]) == 0.1  # the hot block fails less: never below the base rate
+    assert rate([40, 40], [40, 0]) == 0.5 and rate([40, 40], [40, 0], most=1.0) == pytest.approx(1.0)  # clipped above
+    assert rate([40, 40], [40, 0], most=0.05) == 0.1  # a cap under the base rate changes nothing
+    assert rate([40, 40], [40, 0], beta=0.0) == 0.1  # off
+    assert rate([19.9, 19.9], [40, 0]) == 0.1 and rate([40, 40], [19.9, 0]) == 0.1 and rate([0, 0], [0, 0]) == 0.1  # too few runs of one kind
+    assert hotset.excess_failure({"hot": [19.9, 19.9], "full": [40, 0]}, 20) is None
+    assert rate([20, 20], [20, 0]) == 0.5 and rate([1, 1], [1, 0], min_runs=1) == 0.5
+    assert rate([40, 40], [40, 0], explore=0.0, beta=0.3) == pytest.approx(0.3)
 
 
-def test_outcomes_are_counted_by_group_beside_the_decisions_and_survive_learning(tmp_path: Path) -> None:
-    params = HotParams()
+def test_outcomes_are_decayed_counts_by_group_beside_the_decisions_and_survive_learning(tmp_path: Path) -> None:
+    params, decay = HotParams(), hotset.OUTCOME_DECAY
+    assert (decay, hotset.OUTCOME_WINDOW) == (0.98, 50)
     hotset.learn(tmp_path, BOOK, [(1, 1)], params)
     before = hotset.state_path(tmp_path, BOOK).read_bytes()
     assert "outcomes" not in json.loads(before)  # a state nothing was observed in is what it always was
     assert hotset.load(tmp_path, BOOK, params).outcomes == {"hot": [0, 0], "full": [0, 0]}
     for mode, failed in [("hot", True), ("hot", False), ("warmup", False), ("explore", True), ("explore", False)]:
         counted = hotset.observe(tmp_path, BOOK, params, mode, failed)
-    assert counted == {"hot": [2, 1], "full": [3, 1]}
+    expected = {"hot": [pytest.approx(decay + 1), pytest.approx(decay)], "full": [pytest.approx(decay**2 + decay + 1), pytest.approx(decay)]}
+    assert counted == expected  # each group decays at its own outcomes only
     hotset.learn(tmp_path, BOOK, [(1, 1)], params)
     state = hotset.load(tmp_path, BOOK, params)
-    assert (state.outcomes, state.decisions) == ({"hot": [2, 1], "full": [3, 1]}, 2)
-    assert {k: v for k, v in state.dump().items() if k not in ("outcomes", "decisions", "citations", "counter", "members")} == {
-        k: v for k, v in json.loads(before).items() if k not in ("decisions", "citations", "counter", "members")
-    }
+    assert (state.outcomes, state.decisions) == (expected, 2)
     with pytest.raises(KeyError):
         hotset.observe(tmp_path, BOOK, params, "random", True)  # the random null has no outcome group
     hotset.observe(tmp_path / "new", BOOK, params, "warmup", True)  # a first outcome starts the state
     assert (hotset.load(tmp_path / "new", BOOK, params).outcomes, hotset.load(tmp_path / "new", BOOK, params).decisions) == ({"hot": [0, 0], "full": [1, 1]}, 0)
+    old = json.loads(before) | {"outcomes": {"hot": [7, 3], "full": [2, 0]}}  # whole counts, as first stored
+    hotset.state_path(tmp_path / "old", BOOK).parent.mkdir()
+    hotset.state_path(tmp_path / "old", BOOK).write_text(json.dumps(old))
+    assert hotset.load(tmp_path / "old", BOOK, params).outcomes == {"hot": [7, 3], "full": [2, 0]}
+
+
+def test_old_outcomes_are_forgotten_so_a_repaired_hot_set_lets_the_rate_fall_back(tmp_path: Path) -> None:
+    params = HotParams()
+    for _ in range(40):  # an early hot set that misses passages: every hot run fails
+        hotset.observe(tmp_path, BOOK, params, "hot", True)
+        outcomes = hotset.observe(tmp_path, BOOK, params, "explore", False)
+    assert hotset.explore_rate(0.1, 1.0, 0.5, 20, outcomes) == 0.5
+    assert outcomes["hot"][0] == pytest.approx((1 - 0.98**40) / 0.02) and outcomes["hot"][0] < 40  # a decayed count
+    rates = []
+    for _ in range(200):  # the hot set is repaired: hot runs now pass
+        outcomes = hotset.observe(tmp_path, BOOK, params, "hot", False)
+        rates.append(hotset.explore_rate(0.1, 1.0, 0.5, 20, outcomes))
+    assert rates == sorted(rates, reverse=True) and rates[-1] == 0.1
+    assert next(i for i, r in enumerate(rates) if r < 0.5) < 50 and next(i for i, r in enumerate(rates) if r < 0.3) < 100  # within a window or two
+    assert outcomes["hot"][0] < hotset.OUTCOME_WINDOW and outcomes["hot"][1] / outcomes["hot"][0] < 0.02
 
 
 def test_concurrent_processes_lose_no_outcome_and_no_decision(tmp_path: Path) -> None:
     script = (
         "import sys; from pathlib import Path; from nanoagent.plugin import hotset; from nanoagent.plugin.handbook import Handbook\n"
-        "book = Handbook.parse(Path(sys.argv[1]).read_text()); worker = int(sys.argv[3])\n"
+        "book = Handbook.parse(Path(sys.argv[1]).read_text())\n"
         "for i in range(40):\n"
-        "    hotset.observe(Path(sys.argv[2]), book, hotset.HotParams(), 'hot' if (i + worker) % 2 else 'explore', i % 4 == 0)\n"
+        "    hotset.observe(Path(sys.argv[2]), book, hotset.HotParams(), 'hot' if i % 2 else 'explore', i % 2 == 1)\n"
         "    hotset.learn(Path(sys.argv[2]), book, [(1, 1)], hotset.HotParams())\n"
     )
     (tmp_path / "book.txt").write_text(handbook_text(), encoding="utf-8")
-    workers = [subprocess.Popen([sys.executable, "-c", script, str(tmp_path / "book.txt"), str(tmp_path / "shared"), str(n)], stderr=subprocess.PIPE, text=True) for n in range(6)]
+    workers = [subprocess.Popen([sys.executable, "-c", script, str(tmp_path / "book.txt"), str(tmp_path / "shared")], stderr=subprocess.PIPE, text=True) for _ in range(6)]
     for worker in workers:
         assert worker.wait() == 0, worker.stderr.read()
     state = hotset.load(tmp_path / "shared", BOOK, HotParams())
-    assert state.outcomes == {"hot": [120, 30], "full": [120, 30]} and state.decisions == 240
+    count = pytest.approx((1 - hotset.OUTCOME_DECAY**120) / (1 - hotset.OUTCOME_DECAY))  # 120 outcomes a group, in any order
+    assert state.outcomes == {"hot": [count, count], "full": [count, 0]} and state.decisions == 240

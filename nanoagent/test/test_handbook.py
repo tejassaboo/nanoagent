@@ -112,3 +112,11 @@ def test_the_handbook_is_read_from_the_plugin_folder(tmp_path: Path) -> None:
     (tmp_path / "other.txt").write_text("Another handbook.\n", encoding="utf-8")
     assert handbooks.read(tmp_path) == Handbook.parse(SMALL)
     assert handbooks.read(tmp_path, "other.txt").text == "Another handbook.\n"
+
+
+def test_crlf_line_ends_give_the_same_handbook() -> None:
+    unix = Handbook.parse(handbook_text())
+    for end in ("\r\n", "\r"):
+        other = Handbook.parse(handbook_text().replace("\n", end))
+        assert (other.lines, other.chunks, other.sha256) == (unix.lines, unix.chunks, unix.sha256)
+        assert other.show(numbered=True) == unix.show(numbered=True) and "\r" not in other.show([0, 1])

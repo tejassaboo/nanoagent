@@ -10,7 +10,7 @@ Each cited chunk's fingerprint is added once to a count-min sketch of citation c
 estimate has reached ``min_count`` is added to a Bloom filter, the hot set; with the default 2, one stray
 citation admits nothing. The number of decisions learned from is counted.
 
-**Selecting.** Until ``min_decisions`` decisions have been learned, and while the filter reports no chunk,
+**Selecting.** Until ``min_decisions`` decisions have been learned, or while the filter reports no chunk,
 the selection is the whole handbook (``warmup``). After that it is every chunk the filter reports, in
 handbook order (``hot``): the same block for every request until the next chunk is admitted, so a
 provider's prompt-prefix cache applies to it.
@@ -24,9 +24,13 @@ in every process, and it is the same for ``hot`` and for the random null.
 **Adapting.** :func:`observe` counts, per handbook, how many runs that were sent the hot block failed and
 how many that were sent the whole handbook did (:data:`OUTCOME_GROUPS`). :func:`explore_rate` raises the
 exploration probability by ``beta`` times the excess of the first failure rate over the second: the whole
-handbook fails too (the model errs), so only the excess says the hot block is missing passages. The
-counters are separate from ``decisions``, are written only by a caller that adapts, and are absent from a
-state no such caller has touched.
+handbook fails too (the model errs), so only the excess says the hot block is missing passages. Two things
+keep noise from raising the rate. The excess used is a lower confidence bound (:func:`excess_failure`,
+:data:`ADAPT_Z`), so two rates that differ by chance add nothing. And the counts forget: each new outcome
+of a group first multiplies that group's counts by :data:`OUTCOME_DECAY`, so they weigh about the last
+:data:`OUTCOME_WINDOW` runs of that group and an early, incomplete hot set does not keep the rate raised.
+The counters are separate from ``decisions``, are written only by a caller that adapts, and are absent
+from a state no such caller has touched.
 
 **Guarantees.** The count-min sketch never undercounts, so a chunk cited ``min_count`` times is always
 admitted; it overcounts by at most ``epsilon * total`` with probability ``1 - delta``
@@ -60,6 +64,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import json
+import math
 import os
 import tempfile
 from collections.abc import Iterable, Iterator
@@ -75,6 +80,9 @@ TWINS = ("sketch", "exact")
 STATE_VERSION = 1
 # A run's mode -> the outcome counter it belongs to: the hot block was sent, or the whole handbook was.
 OUTCOME_GROUPS = {"hot": "hot", "warmup": "full", "explore": "full"}
+OUTCOME_DECAY = 0.98  # a group's counts are multiplied by this before each new outcome of the group
+OUTCOME_WINDOW = round(1 / (1 - OUTCOME_DECAY))  # 50: what a decayed count tends to, the runs it weighs
+ADAPT_Z = 1.0  # standard errors subtracted from the excess failure rate: a one-sided bound of about 84%
 
 
 @dataclass(frozen=True)
@@ -102,7 +110,7 @@ class HotSet:
     def __init__(self, handbook_sha256: str, chunks: int, params: HotParams) -> None:
         self.handbook_sha256, self.chunks, self.params = handbook_sha256, chunks, params
         self.decisions = 0
-        self.outcomes: dict[str, list[int]] = {"hot": [0, 0], "full": [0, 0]}  # group -> [runs, failures]
+        self.outcomes: dict[str, list[float]] = {"hot": [0, 0], "full": [0, 0]}  # group -> decayed [runs, failures]
         exact = params.twin == "exact"
         self.counter: Counter = ExactCounter() if exact else CountMinSketch(CMS_EPSILON, CMS_DELTA, f"hot:{params.seed}:count")
         self.members: Membership = ExactSet() if exact else BloomFilter(max(1, chunks), params.bloom_p, f"hot:{params.seed}:member")
@@ -163,7 +171,7 @@ class HotSet:
         loaded = cls(data["handbook_sha256"], data["chunks"], params)
         loaded.decisions = data["decisions"]
         for group, (runs, failures) in data.get("outcomes", {}).items():
-            loaded.outcomes[group] = [int(runs), int(failures)]
+            loaded.outcomes[group] = [runs, failures]
         exact = params.twin == "exact"
         loaded.counter = (ExactCounter if exact else CountMinSketch).load(data["counter"])
         loaded.members = (ExactSet if exact else BloomFilter).load(data["members"])
@@ -252,32 +260,45 @@ def learn(directory: Path, handbook: Handbook, ranges: Iterable[tuple[int, int]]
     return Learned(tuple(cited), tuple(i for i in cited if handbook.chunks[i].fingerprint in admitted), state.decisions)
 
 
-def observe(directory: Path, handbook: Handbook, params: HotParams, mode: str, failed: bool) -> dict[str, list[int]]:
+def observe(directory: Path, handbook: Handbook, params: HotParams, mode: str, failed: bool) -> dict[str, list[float]]:
     """Count one finished run that was sent ``mode`` (a key of :data:`OUTCOME_GROUPS`) and whether it
-    ``failed``, in ``handbook``'s state in ``directory``; returns the counters after it. ``decisions`` and
-    the hot set are untouched. Safe to call from several processes at once."""
+    ``failed``, in ``handbook``'s state in ``directory``; returns the counters after it. The group's counts
+    are first multiplied by :data:`OUTCOME_DECAY`, so they are sums weighted towards its recent runs.
+    ``decisions`` and the hot set are untouched. Safe to call from several processes at once."""
     group = OUTCOME_GROUPS[mode]
     directory.mkdir(parents=True, exist_ok=True)
     path = state_path(directory, handbook)
     with _locked(path.with_suffix(".lock")):
         state = load(directory, handbook, params)
-        state.outcomes[group][0] += 1
-        state.outcomes[group][1] += bool(failed)
+        runs, failures = state.outcomes[group]
+        state.outcomes[group] = [runs * OUTCOME_DECAY + 1, failures * OUTCOME_DECAY + bool(failed)]
         _replace(path, state.dump())
     return state.outcomes
 
 
-def explore_rate(explore: float, beta: float, most: float, min_runs: int, outcomes: dict[str, list[int]]) -> float:
-    """The exploration probability given the outcome counters:
-    ``clip(explore + beta * max(0, f_hot - f_full), explore, most)``, where ``f_hot`` and ``f_full`` are
-    the failure rates of the runs sent the hot block and of those sent the whole handbook. It is
-    ``explore`` while ``beta`` is 0 or either group has fewer than ``min_runs`` runs, and never below
-    ``explore`` (a ``most`` under ``explore`` changes nothing)."""
+def excess_failure(outcomes: dict[str, list[float]], min_runs: int) -> tuple[float, float] | None:
+    """``f_hot - f_full`` and its lower confidence bound, or None while either group has fewer than
+    ``min_runs`` (decayed) runs. ``f`` is a group's failures over its runs; the bound subtracts
+    :data:`ADAPT_Z` standard errors, ``sqrt(f_hot (1 - f_hot) / n_hot + f_full (1 - f_full) / n_full)``,
+    with the decayed run counts as ``n`` (an approximation: the weights are not equal)."""
     (hot_runs, hot_failures), (full_runs, full_failures) = outcomes["hot"], outcomes["full"]
-    if beta <= 0 or min(hot_runs, full_runs) < max(1, min_runs):
+    if min(hot_runs, full_runs) < max(1, min_runs):
+        return None
+    f_hot, f_full = hot_failures / hot_runs, full_failures / full_runs
+    error = math.sqrt(f_hot * (1 - f_hot) / hot_runs + f_full * (1 - f_full) / full_runs)
+    return f_hot - f_full, f_hot - f_full - ADAPT_Z * error
+
+
+def explore_rate(explore: float, beta: float, most: float, min_runs: int, outcomes: dict[str, list[float]]) -> float:
+    """The exploration probability given the outcome counters:
+    ``clip(explore + beta * max(0, bound), explore, most)``, where ``bound`` is the lower confidence bound
+    of the hot block's excess failure rate (:func:`excess_failure`). It is ``explore`` while ``beta`` is 0
+    or either group has fewer than ``min_runs`` runs, and never below ``explore`` (a ``most`` under
+    ``explore`` changes nothing)."""
+    excess = excess_failure(outcomes, min_runs) if beta > 0 else None
+    if excess is None:
         return explore
-    excess = max(0.0, hot_failures / hot_runs - full_failures / full_runs)
-    return max(explore, min(explore + beta * excess, most))
+    return max(explore, min(explore + beta * max(0.0, excess[1]), most))
 
 
 def random_chunks(handbook: Handbook, words: int, seed: int) -> list[int]:

@@ -268,12 +268,14 @@ class PluginAgent(Run):
                     stop_on_submit=self.config.harness.stop_on_submit,
                 )
             )
-        except TaskNotSubmitted:
-            # No verdict, so nothing is learned; say so in the log, beside the `policy:` line above,
-            # so a failed run can still be attributed to the mode it ran in.
+        except Exception as error:
+            # No verdict (no submit, a model error, a timeout, a decide task out of steps), so nothing is
+            # learned; say so in the log, beside the `policy:` line above, so a failed run can still be
+            # attributed to the mode it ran in. An interrupt is not a failure of the run and passes through.
             if policy is not None:
-                print(f"policy learned: {json.dumps({'taught': False, 'reason': 'no submit'}, sort_keys=True)}")
-                if (observed := policy.observe(failed=True)) is not None:  # a run that never submits is a failure
+                reason = "no submit" if isinstance(error, TaskNotSubmitted) else f"the run failed: {type(error).__name__}"
+                print(f"policy learned: {json.dumps({'taught': False, 'reason': reason}, sort_keys=True)}")
+                if (observed := policy.observe(failed=True)) is not None:  # a run without a verdict is a failure
                     print(f"policy observed: {json.dumps(observed, sort_keys=True)}")
             raise
         self.layout.result = PluginResult(plugin=manifest.id, task=task.id, output=outcome.output)
@@ -296,7 +298,8 @@ class PluginAgent(Run):
     def _policy_record(policy: Policy, outcome: TaskOutcome) -> dict[str, Any]:
         """What the run sent of its handbook and, for a hot set, what the finished run taught it."""
         record = policy.record()
-        learned = policy.learn(outcome.agent.messages if outcome.agent is not None else [], outcome.verdict.valid)
+        assert outcome.agent is not None  # an agent or decide task: main has already saved its trajectory
+        learned = policy.learn(outcome.agent.messages, outcome.verdict.valid, outcome.agent.tool_calls)
         if learned is not None:
             record["learned"] = learned
             print(f"policy learned: {json.dumps(learned, sort_keys=True)}")

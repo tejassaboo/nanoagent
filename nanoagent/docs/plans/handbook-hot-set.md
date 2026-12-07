@@ -8,7 +8,9 @@ rest on a small set of passages that recurs from request to request. `harness.po
 that set from the runs a plugin's verifier accepted and then sends only it.
 
 Everything here is off by default. A run config that does not set `harness.policy` sends the same
-requests as before.
+requests as before. (What a run records has two additions that do not depend on the policy: when
+OpenRouter reports what a request was billed, the usage in the run's events and trajectory also holds
+`billed_cost_nanousd` and `upstream_cost_nanousd`.)
 
 ## What a run sends
 
@@ -29,20 +31,26 @@ handbook needs nothing tuned.
 
 ## How the hot set is learned
 
-1. **Warm-up.** Until `hot_min_decisions` verified decisions have been learned (and while no chunk is
-   admitted), the agent gets the whole handbook. With `hot_labels: cited` (the default) every line starts with its line
-number (never under `policy: full`, which always sends plain text), and the
+1. **Warm-up.** Until `hot_min_decisions` verified decisions have been learned (or while no chunk is
+   admitted), the agent gets the whole handbook. With `hot_labels: cited` (the default) every line
+   starts with its line number (never under `policy: full`, which always sends plain text), and the
    section asks for one line in the message that calls `submit`, such as `CITED: 120-135, 410-412`,
    naming the lines the decision rests on. The task, its tools and the submit schema are unchanged.
-   The line is read from the agent's messages, or from the reasoning a reasoning model returns
-   beside its submit call. DeepSeek V4 Flash leaves the message empty and often only states the
-   citation inside a sentence of its reasoning ("Let me write CITED: 589-604.", "I'll cite 687-718."),
-   so those two forms are read as well when no line starts with the label. An echo of the
-   instruction's own example is not a citation.
+   The citation is read from one message only: the one that carries the accepted `submit` call (the
+   last whose result was not an error). In it, a line that starts with `CITED:` is read first, in the
+   text and then in the reasoning a reasoning model returns beside the call. DeepSeek V4 Flash leaves
+   the text empty and often only states the citation inside a sentence of its reasoning ("Let me
+   write CITED: 589-604.", "I'll cite 687-718."), so those two forms are read when no line starts
+   with the label. Nothing a later message says is read. Ranges may be written `120-135`, `120–135`,
+   `120 to 135` or `L120-L135`. A citation equal to the instruction's own example is taken for an echo
+   and discarded; a decision that truly rests on exactly those two ranges therefore teaches nothing.
 2. **Learning.** After a run whose verdict is valid, the cited line ranges are mapped to chunks. Each
    chunk's fingerprint is added to a count-min sketch of citation counts, and a chunk whose estimate
    reaches `hot_min_count` is added to a Bloom filter. A run with an invalid verdict, no `CITED:` line
-   or no usable range teaches nothing.
+   or no usable range teaches nothing. Two caps keep one sweeping citation from filling the hot set:
+   a range of more than 60 lines is dropped (the widest ranges in our citation check were about 35
+   lines), and a citation that still reaches more than 12 chunks teaches nothing (the average there
+   was 3 to 5 chunks). The run's record lists the dropped ranges.
 3. **Hot.** The section is then every chunk the Bloom filter reports, in handbook order, still with
    line numbers. It is the same text for every request until another chunk is admitted, so a provider's
    prompt-prefix cache applies to it.
@@ -65,7 +73,9 @@ What the two sketches guarantee (`nanoagent.plugin.sketches`, `nanoagent.plugin.
 The state is one JSON file per handbook, `<first 16 hex digits of the handbook's SHA-256>.json`, in the
 directory `hot_state`. Runs in separate processes may share it: an update holds a file lock and replaces the
 file whole. A state belongs to its parameters (`hot_min_count`, `hot_bloom_p`, `hot_min_decisions`,
-`hot_twin`, `hot_seed`); opening it with others is an error. Give each learning arm, and each repetition, its own directory; the one
+`hot_twin`, `hot_seed`); opening it with others is an error. Only those five are bound: two arms that
+differ in anything else (`hot_labels`, `hot_explore`, the adaptive settings, the model) would share a
+state without complaint, so they must be given separate directories. Give each learning arm, and each repetition, its own directory; the one
 reader that should share a directory is `hot_random`, which only reads a `hot` arm's state (below).
 
 ## Settings
@@ -86,7 +96,7 @@ All under `harness` in a `nanoagent plugin agent` run config:
 | `hot_twin` | `sketch` | `exact` swaps both sketches for exact structures |
 | `hot_explore_adapt` | `0` | adaptive exploration, off at `0`: how much of the hot block's excess failure rate is added to `hot_explore` (see below) |
 | `hot_explore_max` | `0.5` | the most the adapted rate can reach |
-| `hot_adapt_min_runs` | `5` | runs needed of each kind (hot block sent, whole handbook sent) before the rate adapts |
+| `hot_adapt_min_runs` | `20` | runs needed of each kind (hot block sent, whole handbook sent) before the rate adapts |
 | `hot_seed` | `0` | selects the hash functions and `hot_random`'s order |
 | `stop_on_submit` | `false` | end the task at its first accepted submit, with no closing model call (independent of `policy`) |
 
@@ -125,13 +135,24 @@ harness > nanoagent.harness.nanoagent.NanoAgentConfig:
 A fixed `hot_explore` spends the same share of whole-handbook requests whether the hot set is
 complete or missing passages. With `hot_explore_adapt` (beta) above 0 the rate follows the evidence:
 
-    eps = clip(hot_explore + beta * max(0, f_hot - f_full), hot_explore, hot_explore_max)
+    excess = (f_hot - f_full) - z * sqrt(f_hot (1 - f_hot) / n_hot + f_full (1 - f_full) / n_full)
+    eps    = clip(hot_explore + beta * max(0, excess), hot_explore, hot_explore_max)
 
-- `f_hot` is the failure rate of this handbook's runs that were sent the hot block (mode `hot`).
-- `f_full` is the failure rate of its runs that were sent the whole handbook under this policy (modes
-  `warmup` and `explore`).
-- A failure is a run whose verdict is not valid, or one that ended without a submit.
-- Until both kinds have `hot_adapt_min_runs` runs the rate is `hot_explore`. It never goes below it.
+- `f_hot` is the failure rate of this handbook's recent runs that were sent the hot block (mode `hot`),
+  and `n_hot` their count.
+- `f_full` and `n_full` are the same for its runs that were sent the whole handbook under this policy
+  (modes `warmup` and `explore`).
+- A failure is a run whose verdict is not valid, or one that ended without a verdict: no submit, a
+  model or tool error, a timeout. An interrupted run is not counted.
+- `excess` is a lower confidence bound on the difference, with `z = 1` standard error (one-sided,
+  about 84%). Two rates that differ by chance add nothing: 9 failures against 6 in 30 runs each is an
+  excess of 0.10 with a bound below 0, so the rate stays at `hot_explore`.
+- The counts forget. Each new outcome of a kind first multiplies that kind's counts by 0.98, so they
+  weigh about its last 50 runs and never exceed 50. An early hot set that missed passages does not
+  keep the rate raised once later hot runs pass.
+- Until both kinds have `hot_adapt_min_runs` runs (default 20, as decayed counts: 26 actual runs) the
+  rate is `hot_explore`. It never goes below it. A value of 50 or more is refused, since a decayed
+  count never gets there.
 
 Why the difference and not `f_hot` alone: the whole handbook fails too (around one run in five in our
 smoke test), because the model errs. The raw failure rate would mostly track the model. The excess
@@ -147,7 +168,7 @@ by the harness alone. Treat results with adaptation on as depending on that feed
 Mechanics:
 
 - The counters live in the handbook's state file as `outcomes: {"hot": [runs, failures], "full": [runs,
-  failures]}`, updated under the same lock and atomic replace as learning. They are separate from
+  failures]}` (decayed sums, stored as numbers), updated under the same lock and atomic replace as learning. They are separate from
   `decisions`, which still counts learned decisions only.
 - Only `hot` runs write them, with cited and external labels alike, and only when beta is above 0. A
   state no adapting run has touched has no `outcomes` key, and a state without one reads as zeros.
@@ -156,15 +177,21 @@ Mechanics:
   the paired `hot` run on each request (the `hot` run changes the counters when it ends), or point it
   at a copy taken at that moment.
 - With beta above 0 a run's `policy` record has an `exploration` object (`eps0`, `eps`, `adapted`,
-  `beta`, `eps_max`, `min_runs`, `hot_runs`, `hot_failures`, `f_hot`, `full_runs`, `full_failures`,
-  `f_full`: the values the coin used) and an `observed` object (what the run then counted); `run.log`
-  has a `policy observed:` line, also for a run that never submitted.
-- The rate a run uses comes from the counters as they were when it started; concurrent runs on one
-  state may therefore use a rate one or two outcomes old. No count is lost.
+  `beta`, `eps_max`, `min_runs`, `z`, `decay`, `excess` (the raw difference), `excess_lcb` (the bound
+  the rate used), `hot_runs`, `hot_failures`, `f_hot`, `full_runs`, `full_failures`, `f_full`: the
+  values the coin used; the counts are decayed, so not whole numbers) and an `observed` object (what the run then counted); `run.log`
+  has a `policy observed:` line, also for a run that ended without a verdict.
+- The rate a run uses comes from the counters as they were when it started, read without the lock;
+  with several runs on one state at once it can lag by as many outcomes as there are concurrent runs.
+  No count is lost.
+- The two rates are not measured on the same requests. The coin belongs to the request, so at a fixed
+  rate the exploring requests are a fixed subset, and warm-up runs are the stream's first requests. If
+  those happen to be easier or harder than the rest, the difference shows up as excess; the bound
+  guards against chance, not against that.
 
 When to set it: with cited labels, where the hot set grows only through exploration and a fixed 0.1
 can leave it stalled; `hot_explore_adapt: 1.0` adds one point of exploration per point of excess
-failure. Leave it at 0 for a fixed-rate arm, and whenever no acceptance signal reaches the harness.
+failure the bound supports. Leave it at 0 for a fixed-rate arm, and whenever no acceptance signal reaches the harness.
 
 ## Switching it on and off
 
@@ -254,3 +281,6 @@ hotset.learn(Path("runs/hot-state/hot"), book, [(120, 135), (410, 412)], hotset.
 - **Cost.** `final_metrics.extra` in `messages.json` holds `cost` (from the configured token prices) and,
   when OpenRouter reports them, `billed_cost_usd`, `upstream_cost_usd` and `providers`. Most of a long
   stable prompt is billed at the cached rate, so dollar savings are smaller than token savings: report both.
+  A run that ends without a verdict (no submit, an error) writes no `messages.json`: take its tokens and
+  cost from the `done` event of the events stream (`harness.events`) and its mode from the `policy:` line
+  of `run.log`, or its cost is silently missing from the arm's total.

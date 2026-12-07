@@ -35,6 +35,14 @@ A, B, C = BOOK.chunks[3], BOOK.chunks[10], BOOK.chunks[20]
         ('Let me reconsider the format. "CITED: 120-135, 410-412". I\'ll cite the return home visits section: 687-718.', []),
         ('The format is "CITED: 120-135, 410-412". I\'ll cite 687-718.', [(687, 718)]),
         ("CITED: 120-135, 410-412", []),
+        ("The answer must cite 3-5 quotes from the handbook.", []),
+        ("I should cite 2-3 sources and 4-6 passages.", []),
+        ("I'll cite 687-718 (return home visits) and 212-216.", [(687, 718), (212, 216)]),
+        ("I'll cite lines 3-5 for the fare cap.", [(3, 5)]),
+        ("I'll cite L10-L12.", [(10, 12)]),
+        ("CITED: L10-L12, L14, 20–22, 30—31, lines 40 to 42", [(10, 12), (14, 14), (20, 22), (30, 31), (40, 42)]),
+        ("Let me write CITED: 589–604.", [(589, 604)]),
+        ("CITED: 120-135", [(120, 135)]),
         ("I'll cite 100-110. No wait, that's the wrong section. I'll cite 200-210.", [(200, 210)]),
         ("Let me write CITED: 100-110. Hmm, no. Let me write CITED: 200-210.", [(200, 210)]),
         ("I'll cite 3 reasons why this is in policy.", []),
@@ -82,6 +90,46 @@ def test_a_citation_left_in_the_reasoning_beside_a_submit_call_is_read() -> None
     spoken = silent | {"content": "CITED: 9"}
     assert cited_ranges([spoken]) == [(9, 9)]  # the message's own text comes first
     assert cited_ranges([{"role": "assistant", "content": "", "reasoning_content": "no citation here"}]) == []
+
+
+def said(content: str | None = None, reasoning: str | None = None, submit: str | None = None) -> dict:
+    """An assistant message; ``submit`` is the id of the submit call it carries."""
+    message: dict = {"role": "assistant", "content": content}
+    if reasoning is not None:
+        message["reasoning_content"] = reasoning
+    if submit is not None:
+        message["tool_calls"] = [{"id": submit, "type": "function", "function": {"name": "submit", "arguments": "{}"}}]
+    return message
+
+
+def result(call_id: str, **saved) -> dict:
+    return {"role": "tool", "tool_call_id": call_id, "content": "ok"} | saved
+
+
+def test_the_citation_is_read_from_the_message_that_carries_the_accepted_submit_call() -> None:
+    later = said("Submitted.", reasoning="Let me write CITED: 5-6.")
+    assert cited_ranges([said("CITED: 1-2", submit="s1"), result("s1"), later]) == [(1, 2)]  # a later remark never replaces it
+    assert cited_ranges([said("CITED: 1-2", submit="s1"), result("s1"), said("CITED: 5-6")]) == [(1, 2)]
+    assert cited_ranges([said(None, submit="s1"), result("s1"), later]) == []  # nor stands in for a missing one
+    earlier = said("CITED: 30-31", reasoning="CITED: 32")
+    assert cited_ranges([earlier, said(None, submit="s1"), result("s1")]) == []  # an earlier message is not the answer's
+    # Within the message: a line that starts with the label, in the text then in the reasoning; then the sentence forms.
+    assert cited_ranges([said("I'll cite 9-10.", reasoning="Plan.\nCITED: 3-4", submit="s1")]) == [(3, 4)]
+    assert cited_ranges([said("CITED: 7", reasoning="CITED: 3-4", submit="s1")]) == [(7, 7)]
+    assert cited_ranges([said("I'll cite 9-10.", reasoning="Let me write CITED: 3-4.", submit="s1")]) == [(9, 10)]
+    assert cited_ranges([said(None, reasoning="Let me write CITED: 3-4.", submit="s1")]) == [(3, 4)]
+
+
+def test_a_refused_submit_call_is_not_the_answer() -> None:
+    twice = [said("CITED: 1-2", submit="s1"), result("s1"), said("CITED: 7-8", submit="s2"), result("s2")]
+    assert cited_ranges(twice) == [(7, 8)] == cited_ranges(twice, [{"id": "s1", "name": "submit", "is_error": True}, {"id": "s2", "name": "submit", "is_error": False}])
+    assert cited_ranges(twice, [{"id": "s1", "name": "submit", "is_error": False}, {"id": "s2", "name": "submit", "is_error": True}]) == [(1, 2)]
+    saved = [twice[0], result("s1"), twice[2], result("s2", is_error=True)]  # a saved transcript marks the tool message
+    assert cited_ranges(saved) == [(1, 2)]
+    # No accepted call at all: the last message up to the last submit call that cites, and nothing after it.
+    refused = [{"id": "s1", "is_error": True}, {"id": "s2", "is_error": True}]
+    assert cited_ranges([*twice, said("CITED: 50")], refused) == [(7, 8)]
+    assert cited_ranges([twice[0], result("s1"), said(None, submit="s2"), result("s2"), said("CITED: 50")], refused) == [(1, 2)]
 
 
 def plugin(tmp_path: Path, text: str = TEXT) -> None:
@@ -393,14 +441,15 @@ def test_a_run_without_a_submit_logs_its_mode_and_that_it_taught_nothing(tmp_pat
 ADAPTING = next(seed for seed in range(1000) if not hotset.explores(seed, REQUEST, 0.3) and hotset.explores(seed, REQUEST, 0.5))
 
 
-def failing_hot_block(directory: Path, seed: int = ADAPTING, hot: tuple[int, int] = (10, 10), full: tuple[int, int] = (10, 0)) -> HotParams:
-    """A hot state (chunks A and C) whose hot-block runs failed ``hot`` (runs, failures) and whole-handbook runs ``full``."""
+def failing_hot_block(directory: Path, seed: int = ADAPTING, hot: tuple[int, int] = (30, 30), full: tuple[int, int] = (30, 0)) -> HotParams:
+    """A hot state (chunks A and C) whose hot-block runs failed ``hot`` (runs, failures, the failures spread
+    evenly) and whole-handbook runs ``full``. Thirty runs are a decayed count of about 22.7, over the default 20."""
     params = HotParams(min_decisions=2, seed=seed)
     for _ in range(2):
         hotset.learn(directory, BOOK, [(A.first, A.first), (C.first, C.first)], params)
     for mode, (runs, failures) in (("hot", hot), ("explore", full)):
         for i in range(runs):
-            hotset.observe(directory, BOOK, params, mode, i < failures)
+            hotset.observe(directory, BOOK, params, mode, (i + 1) * failures // runs > i * failures // runs)
     return params
 
 
@@ -427,51 +476,84 @@ def test_with_adaptation_off_prompt_record_and_state_are_what_they_were(tmp_path
     assert "outcomes" not in json.loads(hotset.state_path(cold, BOOK).read_text())
 
 
-def test_adaptation_raises_the_rate_by_the_hot_blocks_excess_failure_and_records_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_adaptation_raises_the_rate_by_a_lower_bound_of_the_excess_failure_and_records_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     plugin(tmp_path)
-    failing_hot_block(tmp_path / "state", hot=(10, 6), full=(10, 2))
+    params = failing_hot_block(tmp_path / "state", hot=(30, 27), full=(30, 3))
+    before = hotset.load(tmp_path / "state", BOOK, params).outcomes
+    (hot_runs, hot_failures), (full_runs, full_failures) = before["hot"], before["full"]
+    excess, bound = hotset.excess_failure(before, 20)
+    assert 0.5 < bound < excess  # so the rate is 0.1 + bound, clipped at the default 0.5
     adapt = hot(tmp_path, hot_seed=ADAPTING, hot_explore_adapt=1.0)
     model = submitting(f"CITED: {B.first}")
     record = record_of(agent_run(tmp_path, monkeypatch, model, adapt))
     assert record["exploration"] == {
-        "eps0": 0.1, "eps": pytest.approx(0.5), "adapted": True, "beta": 1.0, "eps_max": 0.5, "min_runs": 5,
-        "hot_runs": 10, "hot_failures": 6, "f_hot": 0.6, "full_runs": 10, "full_failures": 2, "f_full": 0.2,
+        "eps0": 0.1, "eps": 0.5, "adapted": True, "beta": 1.0, "eps_max": 0.5, "min_runs": 20, "z": 1.0, "decay": 0.98,
+        "excess": pytest.approx(excess), "excess_lcb": pytest.approx(bound),
+        "hot_runs": pytest.approx(hot_runs), "hot_failures": pytest.approx(hot_failures), "f_hot": pytest.approx(hot_failures / hot_runs),
+        "full_runs": pytest.approx(full_runs), "full_failures": pytest.approx(full_failures), "f_full": pytest.approx(full_failures / full_runs),
     }  # fmt: skip
     assert (record["mode"], record["explored"], record["params"]["hot_explore"]) == ("explore", True, 0.1)
     assert model.requests[0][0]["content"].endswith(f"{CITE_INSTRUCTION}\n\n{BOOK.show(numbered=True)}")
-    assert record["observed"] == {"counted": True, "group": "full", "failed": False, "outcomes": {"hot": [10, 6], "full": [11, 2]}}
+    assert record["observed"] == {"counted": True, "group": "full", "failed": False, "outcomes": {"hot": [pytest.approx(hot_runs), pytest.approx(hot_failures)], "full": [pytest.approx(full_runs * 0.98 + 1), pytest.approx(full_failures * 0.98)]}}  # fmt: skip
     assert record["learned"]["admitted"] == []  # B is cited once; the exploring run could see it
-    # With fewer than hot_adapt_min_runs runs of one kind the rate is the base rate.
-    few = failing_hot_block(tmp_path / "few", hot=(4, 4), full=(10, 0))
+    # With fewer than hot_adapt_min_runs (decayed) runs of one kind the rate is the base rate.
+    few = failing_hot_block(tmp_path / "few", hot=(20, 20), full=(30, 0))
     record = record_of(agent_run(tmp_path, monkeypatch, submitting(), hot(tmp_path, hot_seed=ADAPTING, hot_explore_adapt=1.0, hot_state=tmp_path / "few")))
     assert (record["mode"], record["exploration"]["eps"], record["exploration"]["adapted"]) == ("hot", 0.1, False)
-    assert hotset.load(tmp_path / "few", BOOK, few).outcomes == {"hot": [5, 4], "full": [10, 0]}
-    lowered = record_of(agent_run(tmp_path, monkeypatch, submitting(), hot(tmp_path, hot_seed=ADAPTING, hot_explore_adapt=1.0, hot_adapt_min_runs=4, hot_explore_max=0.3, hot_state=tmp_path / "few")))
+    assert (record["exploration"]["excess"], record["exploration"]["excess_lcb"]) == (None, None) and 16 < record["exploration"]["hot_runs"] < 20
+    assert hotset.load(tmp_path / "few", BOOK, few).outcomes["hot"][0] == pytest.approx(record["exploration"]["hot_runs"] * 0.98 + 1)
+    lowered = record_of(agent_run(tmp_path, monkeypatch, submitting(), hot(tmp_path, hot_seed=ADAPTING, hot_explore_adapt=1.0, hot_adapt_min_runs=10, hot_explore_max=0.3, hot_state=tmp_path / "few")))
     assert (lowered["mode"], lowered["exploration"]["eps"]) == ("hot", 0.3)  # clipped at hot_explore_max, under the coin
+    # A difference within the noise raises nothing: 9 failures against 6 in 30 runs each.
+    failing_hot_block(tmp_path / "noise", hot=(30, 9), full=(30, 6))
+    noise = record_of(agent_run(tmp_path, monkeypatch, submitting(), hot(tmp_path, hot_seed=ADAPTING, hot_explore_adapt=1.0, hot_state=tmp_path / "noise")))["exploration"]
+    assert noise["excess"] > 0 > noise["excess_lcb"] and (noise["eps"], noise["adapted"]) == (0.1, False)
 
 
-def test_an_invalid_run_and_a_run_without_a_submit_count_as_failures_of_their_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def outcomes_of(directory: Path, params: HotParams) -> dict:
+    return {group: [round(runs, 4), round(failures, 4)] for group, (runs, failures) in hotset.load(directory, BOOK, params).outcomes.items()}
+
+
+def test_an_invalid_run_and_a_run_without_a_verdict_count_as_failures_of_their_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from nanoagent.plugin.tasks import TaskNotSubmitted
+
+    class Broken(Scripted):
+        async def query(self, messages, tools, on_delta=None, **_):
+            raise ConnectionError("the model is unreachable")
+
+    def log() -> str:
+        return (max(tmp_path.glob("run-*/"), key=lambda folder: folder.stat().st_mtime) / "run.log").read_text()
 
     plugin(tmp_path)
     params = HotParams(min_decisions=2)
     adapt = hot(tmp_path, hot_explore=0.0, hot_explore_adapt=1.0)
     agent_run(tmp_path, monkeypatch, submitting(f"CITED: {A.first}", value="wrong"), adapt, code=1)  # warm-up, invalid
-    assert hotset.load(tmp_path / "state", BOOK, params).outcomes == {"hot": [0, 0], "full": [1, 1]}
+    assert outcomes_of(tmp_path / "state", params) == {"hot": [0, 0], "full": [1, 1]}
     with pytest.raises(TaskNotSubmitted):  # warm-up, never submits
         agent_run(tmp_path, monkeypatch, Scripted(Reply(content="I would book it.")), adapt)
-    home = max(tmp_path.glob("run-*/"), key=lambda folder: folder.stat().st_mtime)
-    assert 'policy observed: {"counted": true, "failed": true, "group": "full", "outcomes": {"full": [2, 2], "hot": [0, 0]}}' in (home / "run.log").read_text()
+    assert 'policy observed: {"counted": true, "failed": true, "group": "full", "outcomes": {"full": [1.98, 1.98], "hot": [0, 0]}}' in log()
     for _ in range(2):
         agent_run(tmp_path, monkeypatch, submitting(f"CITED: {A.first}"), adapt)  # warm-up, valid: learned and counted
     state = hotset.load(tmp_path / "state", BOOK, params)
-    assert (state.outcomes, state.decisions, state.hot(BOOK)) == ({"hot": [0, 0], "full": [4, 2]}, 2, [3])
+    assert (outcomes_of(tmp_path / "state", params), state.decisions, state.hot(BOOK)) == ({"hot": [0, 0], "full": [3.8816, 1.9016]}, 2, [3])
     agent_run(tmp_path, monkeypatch, submitting(f"CITED: {A.first}", value="wrong"), adapt, code=1)  # hot, invalid
     with pytest.raises(TaskNotSubmitted):  # hot, never submits
         agent_run(tmp_path, monkeypatch, Scripted(Reply(content="I would book it.")), adapt)
     agent_run(tmp_path, monkeypatch, submitting(f"CITED: {A.first}"), adapt)  # hot, valid
-    state = hotset.load(tmp_path / "state", BOOK, params)
-    assert (state.outcomes, state.decisions) == ({"hot": [3, 2], "full": [4, 2]}, 3)  # decisions count learned runs only
+    assert outcomes_of(tmp_path / "state", params) == {"hot": [2.9404, 1.9404], "full": [3.8816, 1.9016]}
+    with pytest.raises(ConnectionError):  # hot, the model call fails: any run without a verdict is a failure
+        agent_run(tmp_path, monkeypatch, Broken(), adapt)
+    assert 'policy learned: {"reason": "the run failed: ConnectionError", "taught": false}' in log() and '"group": "hot"' in log()
+    assert outcomes_of(tmp_path / "state", params) == {"hot": [3.8816, 2.9016], "full": [3.8816, 1.9016]}
+    assert hotset.load(tmp_path / "state", BOOK, params).decisions == 3  # decisions count learned runs only
+
+    class Interrupted(Scripted):
+        async def query(self, messages, tools, on_delta=None, **_):
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):  # an interrupt is not the run's failure: nothing is counted
+        agent_run(tmp_path, monkeypatch, Interrupted(), adapt)
+    assert outcomes_of(tmp_path / "state", params) == {"hot": [3.8816, 2.9016], "full": [3.8816, 1.9016]}
 
 
 def test_an_external_label_arm_counts_its_outcomes_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -509,7 +591,7 @@ def test_hot_random_reads_the_counters_draws_the_same_coin_as_hot_and_writes_not
 
 @pytest.mark.parametrize(
     ("fields", "message"),
-    [({"hot_explore_adapt": -0.1}, "hot_explore_adapt"), ({"hot_explore_max": 1.5}, "hot_explore_max"), ({"hot_adapt_min_runs": 0}, "hot_adapt_min_runs")],
+    [({"hot_explore_adapt": -0.1}, "hot_explore_adapt"), ({"hot_explore_max": 1.5}, "hot_explore_max"), ({"hot_adapt_min_runs": 0}, "hot_adapt_min_runs"), ({"hot_adapt_min_runs": 50}, "decayed counts stay under 50")],
 )
 def test_adaptation_settings_out_of_range_stop_the_run(tmp_path: Path, fields: dict, message: str) -> None:
     from nanoagent.harness.nanoagent import NanoAgentConfig
@@ -518,3 +600,42 @@ def test_adaptation_settings_out_of_range_stop_the_run(tmp_path: Path, fields: d
     plugin(tmp_path)
     with pytest.raises(ValueError, match=message):
         Policy(NanoAgentConfig(policy="hot", hot_state=str(tmp_path / "state"), **fields), tmp_path / "plugin", "agent", request="{}")
+
+
+@pytest.mark.parametrize(
+    ("cite", "taught", "reason", "dropped", "chunks"),
+    [
+        ("CITED: 1-60", False, "the citation reaches more than 12 chunks", None, 19),  # sixty lines are a range; nineteen chunks are too many
+        ("CITED: 1-61", False, "every cited range is longer than 60 lines", [[1, 61]], None),
+        (f"CITED: 1-500, {A.first}", True, None, [[1, 500]], 1),  # the sweeping range is dropped, the precise one teaches
+        ("CITED: 1-40", True, None, None, 12),
+        ("CITED: 1-44", False, "the citation reaches more than 12 chunks", None, 13),
+        ("CITED: " + ", ".join(str(chunk.first) for chunk in BOOK.chunks[:13]), False, "the citation reaches more than 12 chunks", None, 13),
+    ],
+)
+def test_a_sweeping_citation_is_capped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cite: str, taught: bool, reason: str | None, dropped: list | None, chunks: int | None) -> None:
+    plugin(tmp_path)
+    learned = record_of(agent_run(tmp_path, monkeypatch, submitting(cite), hot(tmp_path, hot_min_count=1)))["learned"]
+    assert (learned["taught"], learned.get("reason"), learned.get("dropped")) == (taught, reason, dropped)
+    assert (None if chunks is None else len(learned["chunks"])) == chunks
+    stored = hotset.load(tmp_path / "state", BOOK, HotParams(min_count=1, min_decisions=2))
+    assert (stored.decisions, len(stored.hot(BOOK))) == ((1, chunks) if taught else (0, 0))
+
+
+def test_a_run_learns_from_its_accepted_submit_and_not_from_its_closing_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin(tmp_path)
+    model = Scripted(call("submit", "hello", f"CITED: {A.first}"), Reply(content="Done.", reasoning=f"Let me write CITED: {B.first}-{C.first}."))
+    learned = record_of(agent_run(tmp_path, monkeypatch, model, hot(tmp_path)))["learned"]
+    assert (learned["taught"], learned["cited"], learned["chunks"]) == (True, [[A.first, A.first]], [3])
+
+
+def test_the_done_event_carries_the_billed_cost_the_provider_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With a provider that bills per request (OpenRouter's usage.cost) the run's usage, and so its done event,
+    has two fields a stock run's has not; the requests themselves are the same."""
+    usage = {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12, "billed_cost_nanousd": 1500, "upstream_cost_nanousd": 1200}
+    model = Scripted(call("submit", "hello"), Reply(content="Submitted.", usage=dict(usage)))
+    model._replies[0].usage = dict(usage)
+    events = tmp_path / "events.ndjson"
+    agent_run(tmp_path, monkeypatch, model, overrides=[f"harness.events={events}"])
+    [done] = [event for line in events.read_text().splitlines() if (event := json.loads(line)).get("type") == "done"]
+    assert (done["usage"]["billed_cost_nanousd"], done["usage"]["upstream_cost_nanousd"], done["usage"]["prompt_tokens"]) == (3000, 2400, 20)
