@@ -19,7 +19,9 @@ requires-python = ">=3.12"
 # actually built, so any object satisfying the `ChatModel` duck-type is a usable model.
 dependencies = [
     "jsonschema>=4.23",
-    "mcp>=1.27,<2",
+    # Floor at 1.26, not 1.27: the course benchmark's environment pins hermes-agent[mcp]==0.19.0, which needs
+    # mcp==1.26.0, and `nanoagent-bench` is installed there. Only the plugin runtime imports mcp.
+    "mcp>=1.26,<2",
     # The OpenAI-compatible client the sglang backend speaks. Floor at 1.40: the backend imports
     # `DefaultAsyncHttpxClient` from the package root and reads `completion_tokens_details` off the
     # usage object, neither of which exists on the 0.x SDK.
@@ -128,6 +130,8 @@ nanoagent = "nanoagent.cli.main:main"
 # The coding-CLI face of the same agent, in Claude Code's flag grammar — its own name because
 # `mgen -p "..."` is what a script written against `claude` already says.
 mgen = "nanoagent.cli.mgen:main"
+# The agent as a benchmark harness: the request on stdin, JSON-line events on stdout.
+nanoagent-bench = "nanoagent.cli.bench:main"
 nanoagent-hermes-runner = "nanoagent.harness.adapters.hermes:main"
 nanoagent-codex-runner = "nanoagent.harness.adapters.codex:main"
 nanoagent-claude-runner = "nanoagent.harness.adapters.claude:main"
