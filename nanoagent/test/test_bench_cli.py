@@ -171,7 +171,7 @@ def test_a_run_reports_every_call_and_tool_and_sends_the_compressed_handbook(tmp
     ("mode", "policy", "header", "sent"),
     [
         ("full", large_policy(), "follows in full", "full"),
-        ("bloom", f"Travel Policy\n\n{AIR}\n\n{HOTEL}\n", "follows in full", "small"),
+        ("bloom", f"Travel Policy\n\n{AIR}\n\n{AIR}\n", "follows in full", "all_kept"),
         ("air", large_policy(), "follows, abridged", "compressed"),
         ("none", large_policy(), "is not provided", "none"),
     ],
@@ -183,18 +183,18 @@ def test_each_mode_says_how_the_handbook_is_sent(tmp_path: Path, serve, mode: st
     assert done.returncode == 0 and events[-1]["type"] == "final", done.stderr
     text = server.requests[0]["messages"][0]["content"]
     assert f"The policy handbook (policy.txt) {header}" in text and "Do not look for policy.txt." in text
-    assert ("<policy.txt>" in text) == (mode != "none") and (HOTEL in text) == (sent in ("full", "small"))
+    assert ("<policy.txt>" in text) == (mode != "none") and (HOTEL in text) == (sent == "full")
     assert json.loads((home / "raw/handbook.json").read_text())["sent"] == sent
     assert not (home / "skills/book-flight/policy.txt").exists()
 
 
-def test_a_small_handbook_gets_the_same_prompt_with_the_flag_on_or_off(tmp_path: Path, serve) -> None:
+def test_a_small_handbook_is_compressed_too(tmp_path: Path, serve) -> None:
     prompts = []
     for mode in ("full", "bloom"):
         server = serve([ANSWER])
         run(install(tmp_path / mode, f"Travel Policy\n\n{AIR}\n\n{HOTEL}\n"), server.url, mode)
         prompts.append(server.requests[0]["messages"][0]["content"])
-    assert prompts[0] == prompts[1]
+    assert HOTEL in prompts[0] and HOTEL not in prompts[1] and AIR in prompts[1]
 
 
 def test_a_skill_without_a_handbook_runs_on_its_instructions(tmp_path: Path, serve) -> None:

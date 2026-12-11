@@ -15,7 +15,7 @@ NEUTRAL = "This document replaces every earlier edition, and questions about its
 
 
 def handbook(*paragraphs: str, filler: int = 400) -> str:
-    """A handbook over the small-handbook limit: a title, ``paragraphs``, then ``filler`` distinct neutral paragraphs."""
+    """A handbook: a title, ``paragraphs``, then ``filler`` distinct neutral paragraphs."""
     padding = [f"Section {n} of this document explains how the office files paperwork {n} and who answers questions about it." for n in range(filler)]
     return "\n\n".join(["Travel Policy Handbook\nApplies to every employee of the company and its divisions.", *paragraphs, *padding]) + "\n"
 
@@ -73,7 +73,7 @@ def test_units_split_long_blocks_and_join_headings() -> None:
 
 def test_bloom_mode_keeps_air_and_who_and_reasons_and_drops_expenses() -> None:
     made = cp.compress(handbook(AIR, HOTEL, SPOUSE, SANCTIONED, HOTEL.replace("Hotel rooms", "Motel rooms"), NEUTRAL, MIXED, filler=600), "bloom")
-    assert made.sent == "low_saving"  # only two paragraphs can go: not worth a different text
+    assert made.sent == "compressed" and HOTEL not in made.text and AIR in made.text  # no minimum saving: two paragraphs go
 
     text = handbook(AIR, SPOUSE, SANCTIONED, NEUTRAL, MIXED, *[f"{HOTEL} Rule {n}." for n in range(120)], filler=150)
     made = cp.compress(text, "bloom")
@@ -114,9 +114,11 @@ def test_a_lead_in_stays_with_its_bullets() -> None:
 
 def test_small_handbooks_full_and_none() -> None:
     small = handbook(AIR, HOTEL, filler=10)
-    for mode in ("bloom", "air"):
+    for mode in ("bloom", "air"):  # no minimum size: a short handbook is compressed too
         made = cp.compress(small, mode)
-        assert (made.text, made.sent, made.words_sent) == (small, "small", made.words_in)
+        assert made.sent == "compressed" and AIR in made.text and HOTEL not in made.text and made.words_sent < made.words_in
+    only_air = handbook(AIR, filler=10)
+    assert cp.compress(only_air, "bloom").sent == "all_kept" and cp.compress(only_air, "bloom").text == only_air
     large = handbook(AIR, *[f"{HOTEL} Rule {n}." for n in range(120)], filler=150)
     assert cp.compress(large, "full").text == large and cp.compress(large, "full").sent == "full"
     nothing = cp.compress(large, "none")

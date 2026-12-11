@@ -19,8 +19,8 @@ weight. The sketches are the fixed-memory form of the rule, and the rule is what
 exact counts (:func:`term_sets`, :func:`exact_counts`) select nearly the same units.
 
 Mode ``air`` is the naive contrast, keeping only units that name air travel. ``full`` sends the handbook as it
-is and ``none`` sends nothing. A handbook under :data:`SMALL_HANDBOOK_WORDS` words, or one whose kept units
-exceed :data:`MAX_KEPT_SHARE` of its words, is sent whole in every mode but ``none``.
+is and ``none`` sends nothing. Modes ``bloom`` and ``air`` apply to a handbook of any length, with no minimum size
+and no minimum saving; a handbook of which they keep every unit is sent as it is.
 
 Standard library only, and no import from the rest of NanoAgent.
 """
@@ -38,8 +38,6 @@ MODES = ("full", "bloom", "air", "none")
 
 SEED = 580
 FALSE_POSITIVE_RATE = 1e-4
-SMALL_HANDBOOK_WORDS = 3500
-MAX_KEPT_SHARE = 0.90
 # A block of more than MAX_UNIT_WORDS words is split; a fragment under MIN_UNIT_WORDS joins the unit after it.
 MAX_UNIT_WORDS = 120
 MIN_UNIT_WORDS = 12
@@ -352,8 +350,8 @@ def render(lines: list[str], units: list[tuple[int, int]], keep: set[int]) -> tu
 class Compressed:
     """What :func:`compress` made of a handbook.
 
-    ``sent`` says how the text came about: ``full`` or ``none`` as asked, ``small`` or ``low_saving`` when a
-    handbook was sent whole in mode ``bloom`` or ``air``, and otherwise ``compressed``.
+    ``sent`` says how the text came about: ``full`` or ``none`` as asked, ``all_kept`` when mode ``bloom`` or
+    ``air`` kept every unit, and otherwise ``compressed``.
     """
 
     text: str
@@ -383,12 +381,10 @@ def compress(text: str, mode: str) -> Compressed:
 
     if mode == "full":
         return whole("full")
-    if words < SMALL_HANDBOOK_WORDS:
-        return whole("small")
     lines = text.splitlines()
     units = split_units(lines)
     keep = select(lines, units, mode)
-    if sum(_words(lines, *units[i]) for i in keep) > MAX_KEPT_SHARE * words:
-        return whole("low_saving")
+    if len(keep) == len(units):
+        return whole("all_kept")
     out, markers = render(lines, units, keep)
     return Compressed(out, mode, "compressed", words, len(out.split()), len(units), len(keep), markers)
