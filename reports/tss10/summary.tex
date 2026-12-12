@@ -57,7 +57,7 @@ A run on DeepSeek therefore used \CmpCodexInput{} input tokens under Codex and \
 \section*{2. Our two ideas}
 \paragraph{Idea 1: the handbook belongs in the prompt, once, byte-identical.}
 Our NanoAgent harness reads the handbook before the first model call and places it in the system prompt.
-The agent no longer spends calls finding policy, and the prompt is the same bytes for every request of a company, so the provider's prompt cache serves \CmpNanoagentCachedShare\% of input at a fraction of the price.
+The agent no longer needs calls to find the policy, and the prompt is the same bytes for every request of a company, so the provider's prompt cache serves \CmpNanoagentCachedShare\% of input at a fraction of the price.
 This idea alone gives the large drop against Codex and pi.
 
 \paragraph{Idea 2: send only the policy that can decide a flight, chosen by sketches.}
@@ -75,8 +75,8 @@ Each filter holds one fixed vocabulary, and each plays a different role:
 Filter & Holds words about & A hit means \\
 \midrule
 AP (\OffFilterApStems{} stems) & air travel and price: \emph{flight, fare, airline, economy} & keep the paragraph \\
-V (\OffFilterVStems{} stems) & who travels and approvals: \emph{approval, supervisor} & keep the paragraph \\
-R (\OffFilterRStems{} stems) & reasons to refuse: \emph{prohibited, exceed, exception} & vote to keep \\
+V (\OffFilterVStems{} stems) & who travels and approvals: \emph{approval, contractor} & keep the paragraph \\
+R (\OffFilterRStems{} stems) & reasons to refuse: \emph{prohibited, federal, exception} & vote to keep \\
 N (\OffFilterNStems{} stems) & other expenses: \emph{hotel, meal, mileage, per diem} & vote to drop \\
 \bottomrule
 \end{tabular}
