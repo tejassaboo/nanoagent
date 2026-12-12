@@ -8,6 +8,9 @@
 %   uv run --with matplotlib reports/tss10/make_comparison.py model=openai/gpt-6-luna prefix=Luna   (comparison_luna.*)
 %   uv run --with matplotlib reports/tss10/make_comparison.py model=z-ai/glm-5.3-flash prefix=Glm   (comparison_glm.*)
 %   uv run reports/tss10/make_offline.py                        (offline.tex)
+%   python3 reports/tss10/make_shortcuts.py                     (shortcuts.tex: shortcut baselines, section 4)
+%   python3 reports/tss10/make_errors_counted.py, then make_comparison.py outputs=outputs_errors_counted prefix=E<prefix>
+%     and make_numbers.py runs_folder=outputs_errors_counted suffix=_errors   (errors counted as failures)
 %   cd reports/tss10 && latexmk -pdf report.tex                 (report.pdf)
 % Every measured number in the text is a macro from those files: never type one by hand.
 \documentclass[11pt]{article}
@@ -30,6 +33,7 @@
 \input{comparison_eluna.tex}
 \input{comparison_eglm.tex}
 \input{offline.tex}
+\input{shortcuts.tex}
 
 % \V{ECmp}{\Tal}{NanoagentBloomRight}: a per-task macro of comparison.tex (Cmp, DeepSeek), comparison_gpt.tex (Gpt), comparison_qwen.tex (Qwen), comparison_luna.tex (Luna) or comparison_glm.tex (Glm).
 \newcommand{\V}[3]{\csname #1#2#3\endcsname}
@@ -274,7 +278,30 @@ The gate is a necessary condition, not evidence of accuracy, and it is not indep
 \textbf{Controls.} Three controls separate the effect of \emph{which} text is kept from the effect of sending less text. (1)~An \emph{air-only} filter (\OffFilterAStems{} stems, \OffFilterABits{} bits) keeps a unit only if it contains an air-travel stem. It sends \OffGateAirSentAll\% of the words of the ten handbooks but keeps every deciding line in only \OffGateAirKept{} of the \OffGateCases{} cases, so the gate predicts where it should fail; we ran it as a paid arm to test that prediction. (2)~A \emph{no-handbook} arm sends the skill without the policy, which shows whether the tasks can be answered from the request and general knowledge alone. (3)~Offline, we drew random units of the same total size as the compressor's selection, \OffRandomSeeds{} times per handbook: on average the random selection kept every deciding line in \OffRandomMeanKept{} of the \OffRandomCases{} cases, where the compressor keeps \OffRandomBloomKept{}, and in none of the draws in all of them.
 We also checked that the sketches are not doing hidden work: with exact sets and exact counts in place of the Bloom filters and the Count-Min Sketch, the selection differs in \OffExactUnitsDiffering{} units across the ten handbooks, all kept by a Bloom false positive. The saving comes from the selection rule; the sketches are its fixed-memory form.
 
-\textbf{What keeps the comparison clean.} The flag-off and flag-on arms are the same program at the same commit, on the same model, provider and settings, with the same user prompts, fare files, expected answers and verifiers; no file under \texttt{tasks/} differs between arms. Only the handbook text in the system prompt differs. In both arms the handbook is in the prompt and \texttt{policy.txt} is removed from the run's own copy of the skill, so an agent in the flag-on arm cannot recover the dropped text by opening the file, and the flag-off arm does not spend tool calls reading it; we count the runs whose transcript shows a tool call that names \texttt{policy.txt}. The compressed text is fixed per task (its SHA-256 is recorded with each run, and the comparison script fails if two runs of a task in one arm sent different bytes), so no case gets a handbook tailored to its request. The two arms ran together in one sweep, so each repeat of a case was made on both arms at about the same time. On the three short-handbook tasks this was at first not so on DeepSeek and in the first two gpt-oss repeats (the flag-on runs were a day younger than the flag-off ones); every run of those tasks on those two models was therefore made again, all arms on one day (section~7), and only the same-day runs are counted. Pilot runs are moved out of the output folder beforehand, a run ended by a provider error is moved out and made again in whichever arm it occurred, and the script pools runs of two builds of our harness only where both sent the same handbook bytes (section~7). The metrics, the analysis and the margin were written down before the main sweep (\texttt{PREREGISTRATION.md} in our report folder); section~7 lists where the runs departed from that plan.
+\textbf{No shortcut answers the cases.} If a simple rule could pass the cases, a compressed handbook could look harmless because the handbook was never needed. Table~\ref{tab:shortcuts} scores such rules against the \ScCases{} expected answers (\texttt{make\_shortcuts.py}). Booking the cheapest fare is right in \ScCheapest{} cases, and the cheapest economy fare in \ScCheapestEconomy{}; refusing everything could be right at most \ScAlwaysRefuse{} times. The booked option is the first in its fare file \ScFirst{} times, the last \ScLast{} times and in between \ScMiddle{} times, so its place gives nothing away. The cases also vary in form: \ScSchemas{} different fare-file layouts, \ScOptionsMin{} to \ScOptionsMax{} options per case, and prompts of \ScPromptMin{} to \ScPromptMax{} words, each written by hand. Without the handbook the agent is right in \ScNohandbookRight{} of \ScNohandbookRuns{} DeepSeek runs (\ScNohandbookTaskMin{} to \ScNohandbookTaskMax{} of 10 per task), against \ECmpNanoagentAccuracy\% with it, so most answers turn on the handbook's text, which is the text the compressor decides about.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{lr}
+\toprule
+Rule & Cases right (of \ScCases{}) \\
+\midrule
+Book the cheapest fare & \ScCheapest{} \\
+Book the cheapest economy fare & \ScCheapestEconomy{} \\
+Refuse every request (upper bound) & \ScAlwaysRefuse{} \\
+Book the first option listed & \ScFirst{} \\
+No handbook (DeepSeek, \texttt{nanoagent-nohandbook}) & \ScNohandbookRight{} \\
+Whole handbook (DeepSeek, \texttt{nanoagent}, mean of 3 repeats) & \ECmpNanoagentAccuracy \\
+\bottomrule
+\end{tabular}
+\caption{Shortcut rules against the expected answers. The first four use only the case's fare file; ``refuse every request'' counts every refusal as right, though a refusal must also name the right categories.}
+\label{tab:shortcuts}
+\end{table}
+
+\textbf{The limits of this variation.} All ten tasks are the same kind of job, a flight booked or refused under a travel policy, with one answer format, so the variation is in the handbooks, the travellers and the fares, not in the kind of task; we claim nothing beyond policy-grounded decisions of this sort. The refusals lean on approval and eligibility, and the distance category never decides a case. On DeepSeek the flag-off arm is right in every run on several tasks, where only a loss could show; the weaker models leave the room in which a gain could appear.
+
+\textbf{What keeps the comparison clean.} The flag-off and flag-on arms are the same program at the same commit, on the same model, provider and settings, with the same user prompts, fare files, expected answers and verifiers; no file under \texttt{tasks/} differs between arms. Only the handbook text in the system prompt differs. In both arms the handbook is in the prompt and \texttt{policy.txt} is removed from the run's own copy of the skill, so an agent in the flag-on arm cannot recover the dropped text by opening the file, and the flag-off arm does not spend tool calls reading it; we count the runs whose transcript shows a tool call that names \texttt{policy.txt}. The compressed text is fixed per task (its SHA-256 is recorded with each run, and the comparison script fails if two runs of a task in one arm sent different bytes), so no case gets a handbook tailored to its request. The two arms ran together in one sweep, so each repeat of a case was made on both arms at about the same time. On the three short-handbook tasks this was at first not so on DeepSeek and in the first two gpt-oss repeats (the flag-on runs were a day younger than the flag-off ones); every run of those tasks on those two models was therefore made again, all arms on one day (section~7), and only the same-day runs are counted. Pilot runs are moved out of the output folder beforehand, a run ended by a provider error counts as a failure in whichever arm it occurred (its retry is reported only as a sensitivity check, section~7), and the script pools runs of two builds of our harness only where both sent the same handbook bytes (section~7). The metrics, the analysis and the margin were written down before the main sweep (\texttt{PREREGISTRATION.md} in our report folder); section~7 lists where the runs departed from that plan.
 \section*{5. Baseline and Fair Comparisons}
 We make two comparisons, each within one model, and they answer different questions.
 
