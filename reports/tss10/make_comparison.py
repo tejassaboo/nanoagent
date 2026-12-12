@@ -232,6 +232,12 @@ def change(values: list[float]) -> float:
     return 100 * (math.exp(mean(values)) - 1)
 
 
+def tokens(runs: list[dict]) -> list[int]:
+    """The input tokens of the runs that made a model call. A run that ended in a provider error before any call (a
+    failure for accuracy) has none, so the token comparisons leave it out, and a case with no such run on an arm too."""
+    return [r["efficiency"]["tokens"]["input"] for r in runs if r["efficiency"]["tokens"]["input"] > 0]
+
+
 def compare(config: ComparisonConfig, arms: dict[str, Arm], scopes: dict[str, list[str]], prices: dict) -> dict[str, float | int | str]:
     """Flag on against flag off over each scope of tasks: the accuracy difference in points (mean of the per-case
     differences, its interval, the sign test and the margin), the input tokens' paired geometric-mean ratio as a percent
@@ -242,7 +248,7 @@ def compare(config: ComparisonConfig, arms: dict[str, Arm], scopes: dict[str, li
         cases = [c for c in off if c[0] in tasks]
         by_task = {task: [c for c in cases if c[0] == task] for task in tasks}
         d = {task: [100 * (rate(on[c]) - rate(off[c])) for c in made] for task, made in by_task.items()}
-        logs = {task: [math.log(mean(r["efficiency"]["tokens"]["input"] for r in on[c]) / mean(r["efficiency"]["tokens"]["input"] for r in off[c])) for c in made] for task, made in by_task.items()}
+        logs = {task: [math.log(mean(tokens(on[c])) / mean(tokens(off[c]))) for c in made if tokens(on[c]) and tokens(off[c])] for task, made in by_task.items()}
         up, down, p = sign_test(flat(d))
         low, high = interval(d, mean, config)
         out |= {f"{scope}Cases": len(cases), f"{scope}OffAccuracy": 100 * rate([r for c in cases for r in off[c]]), f"{scope}OnAccuracy": 100 * rate([r for c in cases for r in on[c]]),
@@ -376,7 +382,7 @@ def tables(config: ComparisonConfig, arms: dict[str, Arm], numbers: dict, formal
         book = formal[config.flag_on][task]
         row = {"task": task, "words_in": book["words_in"], "sent_percent": 100 * book["words_sent"] / book["words_in"], "right": [sum(map(right, runs)) for runs in pair], "runs": [len(runs) for runs in pair],
                "input": [mean(r["efficiency"]["tokens"]["input"] for r in runs) for runs in pair],
-               "input_change": change([math.log(mean(r["efficiency"]["tokens"]["input"] for r in on[c]) / mean(r["efficiency"]["tokens"]["input"] for r in off[c])) for c in cases]),
+               "input_change": change([math.log(mean(tokens(on[c])) / mean(tokens(off[c]))) for c in cases if tokens(on[c]) and tokens(off[c])]),
                "billed": [mean(r["efficiency"]["cost_usd"] for r in runs) for runs in pair], "prompt": [prompt(runs) for runs in pair],
                "seconds": [mean(r["efficiency"]["seconds"]["total"] for r in runs) for runs in pair],
                "points": mean(100 * (rate(on[c]) - rate(off[c])) for c in cases)}

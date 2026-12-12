@@ -36,6 +36,15 @@ class ReportConfig(Config):
     harnesses: list[str] = MISSING
 
 
+@dataclass
+class NumbersConfig(ReportConfig):
+    # Another runs folder, such as outputs_errors_counted (every run that ended in a provider error put back in place of
+    # its retry, so it counts as a failure), and the suffix of the files written from it: numbers<suffix>.tex, whose
+    # macros then start with E, task0<suffix>.tex and main_plot<suffix>.pdf. The defaults are the report's own.
+    runs_folder: str = "outputs"
+    suffix: str = ""
+
+
 def macro(*parts: str) -> str:
     """A LaTeX macro name from names such as a harness's and a model's: letters only, digits spelled out."""
     words = re.split(r"[^A-Za-z]+", re.sub(r"\d", lambda d: f" {DIGITS[int(d.group())]} ", " ".join(parts)))
@@ -55,7 +64,7 @@ def runs(config: ReportConfig) -> dict[tuple[str, str, str], list[dict]]:
     version = plugins.benchmark_version()
     hashes = {task: plugins.task_code_hash(task) for task in config.tasks}
     found: dict[tuple[str, str, str, str], list[dict]] = {}
-    for path in sorted((ROOT / "outputs").glob("*/result.json")):
+    for path in sorted((ROOT / getattr(config, "runs_folder", "outputs")).glob("*/result.json")):
         result = json.loads(path.read_text(encoding="utf-8"))
         run = result["run"]
         if run["benchmark_version"] == version and hashes.get(run["task"]) == run["task_code_hash"]:
@@ -139,7 +148,7 @@ def task0(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]])
     return "\n".join(parts)
 
 
-def figure(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]]) -> None:
+def figure(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]], name: str = "main_plot.pdf") -> None:
     """The share of runs right and the mean input tokens per run, by task, a bar per harness, on the first model."""
     model = config.models[0]
     fig, (top, bottom) = plt.subplots(2, 1, figsize=(7, 5), sharex=True)
@@ -155,16 +164,19 @@ def figure(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]]
     top.legend(fontsize=8, ncol=len(config.harnesses))
     top.set_title(model, fontsize=9)
     fig.tight_layout()
-    fig.savefig(HERE / "main_plot.pdf")
+    fig.savefig(HERE / name)
 
 
-def main(config: ReportConfig) -> None:
+def main(config: NumbersConfig) -> None:
     grouped = runs(config)
-    (HERE / "numbers.tex").write_text(numbers(config, grouped), encoding="utf-8")
-    (HERE / "task0.tex").write_text(task0(config, grouped), encoding="utf-8")
-    figure(config, grouped)
-    print(f"wrote numbers.tex, task0.tex and main_plot.pdf in {HERE}")
+    text = numbers(config, grouped)
+    if config.suffix:
+        text = text.replace("\\newcommand{\\", "\\newcommand{\\E")
+    (HERE / f"numbers{config.suffix}.tex").write_text(text, encoding="utf-8")
+    (HERE / f"task0{config.suffix}.tex").write_text(task0(config, grouped), encoding="utf-8")
+    figure(config, grouped, f"main_plot{config.suffix}.pdf")
+    print(f"wrote numbers{config.suffix}.tex, task0{config.suffix}.tex and main_plot{config.suffix}.pdf in {HERE}")
 
 
 if __name__ == "__main__":
-    main(load_config(ReportConfig, [str(HERE / "report.yaml"), *sys.argv[1:]]))
+    main(load_config(NumbersConfig, [str(HERE / "report.yaml"), *sys.argv[1:]]))
